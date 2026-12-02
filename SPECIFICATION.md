@@ -51,7 +51,7 @@ Define evaluation rules against three explicit, selectable target profiles:
    - **Local Host Inspection:** `~/.ssh/*`, `/etc/ssh/sshd_config`, `/etc/ssh/ssh_host_*`, `authorized_keys`, `known_hosts`, system/local X.509 certificate stores, common server configs (nginx, Caddy, HAProxy, Envoy).
    - **Public Identity Sources:** Well-known public endpoints (e.g., `https://github.com/<user>.keys`, GitHub org/user GPG keys, DNS/TLSA/SSHFP records) with explicit opt-in and rate-limit compliance.
 4. **Longitudinal State Store:** Local embedded database (e.g., SQLite with strict schema migrations) storing:
-   - Target inventory, timestamped scan snapshots, normalized cryptographic findings, diff/regression detection across runs, operator risk acceptances/mitigations (with expiration dates and isolation notes per NSA Step 5), and remediation status.
+   - Target inventory, timestamped scan snapshots, normalized cryptographic findings, diff/regression detection across runs, operator risk acceptances/mitigations (with expiration dates, and isolation notes per NSA Action 6), and remediation status.
 5. **Agent-First Interface:**
    - Deterministic, versioned JSON/JSONL output on `stdout` (human logs strictly on `stderr`), documented non-zero exit codes (e.g., policy fail vs. runtime error vs. partial scan), idempotent subcommands.
    - Deterministic **Remediation Prompt Packet Generator**: renders parameterized, template-driven prompts (no LLM required) containing exact target host, observed algorithm/version evidence, target state, verification command to re-run this tool, and rollback warning.
