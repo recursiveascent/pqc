@@ -405,12 +405,16 @@ pub struct Gate {
     pub open: Vec<H>,
     pub accepted: Vec<H>,
     pub expired: Vec<H>,
+    /// Failing findings that depend on others; blocking only when strict.
+    pub external: Vec<H>,
+    pub strict: bool,
 }
 
 /// Apply operator decisions at `as_of`. Expiry is exclusive: at
 /// `as_of == expires_at` the finding reopens. Severity and verdict are
-/// untouched; only the gate changes.
-pub fn disposition(a: &Assessment, decisions: &[Decision], as_of: i64) -> Gate {
+/// untouched; only the gate changes. Unless `strict`, failing findings whose
+/// fix depends on others are listed in `external` and do not fail the gate.
+pub fn disposition(a: &Assessment, decisions: &[Decision], as_of: i64, strict: bool) -> Gate {
     let mut latest: BTreeMap<(&str, &str), &Decision> = BTreeMap::new();
     for d in decisions {
         if d.policy_hash != a.policy_hash || d.profile != a.profile || d.effective_at > as_of {
@@ -421,7 +425,7 @@ pub fn disposition(a: &Assessment, decisions: &[Decision], as_of: i64) -> Gate {
             *slot = d;
         }
     }
-    let (mut open, mut accepted, mut expired) = (vec![], vec![], vec![]);
+    let (mut open, mut accepted, mut expired, mut external) = (vec![], vec![], vec![], vec![]);
     for f in &a.findings {
         if !blocks(f.verdict, a.profile) {
             continue;
@@ -434,6 +438,7 @@ pub fn disposition(a: &Assessment, decisions: &[Decision], as_of: i64) -> Gate {
                     expired.push(f.key.clone());
                 }
             }
+            _ if !strict && f.role.depends_on_others() => external.push(f.key.clone()),
             _ => open.push(f.key.clone()),
         }
     }
@@ -444,7 +449,7 @@ pub fn disposition(a: &Assessment, decisions: &[Decision], as_of: i64) -> Gate {
     } else {
         GateStatus::Fail
     };
-    Gate { status, as_of, open, accepted, expired }
+    Gate { status, as_of, open, accepted, expired, external, strict }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -556,7 +561,7 @@ mod tests {
         assert!(r.contains(&("AUTH_ED25519", Some(Tier::P0), Verdict::Fail)));
         assert!(r.contains(&("AUTH_RSA_3072", Some(Tier::P2), Verdict::Stopgap)));
         assert_eq!(a.findings[0].severity, Some(Tier::P0));
-        assert_eq!(disposition(&a, &[], 0).status, GateStatus::Fail);
+        assert_eq!(disposition(&a, &[], 0, false).status, GateStatus::Fail);
     }
 
     #[test]
@@ -566,7 +571,7 @@ mod tests {
         key(&mut ev, "ssh-key:ssh-mldsa44-ed25519", "aa", Binding::Accepted, Some("set1"));
         let a = evaluate(&snap(ev), p, Profile::ImmediateHybrid);
         assert_eq!(rules(&a), vec![("AUTH_MLDSA44_ED25519", Some(Tier::P3), Verdict::Pass)]);
-        assert_eq!(disposition(&a, &[], 0).status, GateStatus::Pass);
+        assert_eq!(disposition(&a, &[], 0, false).status, GateStatus::Pass);
         let strict = evaluate(&snap({
             let mut ev = Evidence::default();
             key(&mut ev, "ssh-key:ssh-mldsa44-ed25519", "aa", Binding::Accepted, Some("set1"));
@@ -590,7 +595,7 @@ mod tests {
         let f = &a.findings[0];
         assert_eq!((f.severity, f.conditional_severity, f.verdict), (Some(Tier::P3), Some(Tier::P0), Verdict::Unknown));
         assert_eq!(f.evidence.len(), 2);
-        assert_eq!(disposition(&a, &[], 0).status, GateStatus::Pass);
+        assert_eq!(disposition(&a, &[], 0, false).status, GateStatus::Pass);
     }
 
     #[test]
@@ -613,8 +618,8 @@ mod tests {
         kex(&mut ev, &ctx, "ssh-kex:sntrup761x25519-sha512");
         let a = evaluate(&snap(ev), p, Profile::ImmediateHybrid);
         assert_eq!(rules(&a), vec![("KEX_SNTRUP761X25519_MLKEM_UNAVAILABLE", Some(Tier::P3), Verdict::Transitional)]);
-        assert_eq!(disposition(&a, &[], 0).status, GateStatus::Pass);
-        assert_eq!(disposition(&evaluate(&a_snapshot_cnsa(), p, Profile::Cnsa20Strict), &[], 0).status, GateStatus::Fail);
+        assert_eq!(disposition(&a, &[], 0, false).status, GateStatus::Pass);
+        assert_eq!(disposition(&evaluate(&a_snapshot_cnsa(), p, Profile::Cnsa20Strict), &[], 0, false).status, GateStatus::Fail);
     }
 
     fn a_snapshot_cnsa() -> Snapshot {
@@ -630,7 +635,24 @@ mod tests {
         key(&mut ev, &p.recognize("ssh-key", "ssh-future-alg"), "aa", Binding::Accepted, Some("s"));
         let a = evaluate(&snap(ev), p, Profile::ImmediateHybrid);
         assert!(a.findings.is_empty());
-        assert_eq!(disposition(&a, &[], 0).status, GateStatus::Partial);
+        assert_eq!(disposition(&a, &[], 0, false).status, GateStatus::Partial);
+    }
+
+    #[test]
+    fn external_trust_blocks_only_when_strict() {
+        let p = Policy::embedded();
+        let mut ev = Evidence::default();
+        let ctx = context("file", &["/etc/ssl/cert.pem"]);
+        ev.observe("t", &ctx, "/etc/ssl/cert.pem#1", Role::X509Anchor, Facts::Key {
+            algorithm: "x509-ec:1.2.840.10045.3.1.7".into(), bits: None, fingerprint: "r".into(),
+            binding: Binding::Accepted, set: Some("store".into()),
+        });
+        let a = evaluate(&snap(ev), p, Profile::ImmediateHybrid);
+        let g = disposition(&a, &[], 0, false);
+        assert_eq!((g.status, g.open.len(), g.external.len()), (GateStatus::Pass, 0, 2));
+        assert_eq!(disposition(&a, &[], 0, true).status, GateStatus::Fail);
+        // Technical severity is unchanged.
+        assert!(a.findings.iter().all(|f| f.severity == Some(Tier::P0)));
     }
 
     #[test]
@@ -649,12 +671,12 @@ mod tests {
             actor: "ops".into(), effective_at: 100, expires_at: Some(200), isolation_note: "vlan".into(),
             rationale: "migration".into(),
         };
-        assert_eq!(disposition(&a, std::slice::from_ref(&d), 99).status, GateStatus::Fail);
-        assert_eq!(disposition(&a, std::slice::from_ref(&d), 199).status, GateStatus::Pass);
-        let g = disposition(&a, std::slice::from_ref(&d), 200);
+        assert_eq!(disposition(&a, std::slice::from_ref(&d), 99, false).status, GateStatus::Fail);
+        assert_eq!(disposition(&a, std::slice::from_ref(&d), 199, false).status, GateStatus::Pass);
+        let g = disposition(&a, std::slice::from_ref(&d), 200, false);
         assert_eq!((g.status, g.expired.len()), (GateStatus::Fail, 1));
         let revoke = Decision { revision: 2, action: Action::Revoke, expires_at: None, effective_at: 150, ..d.clone() };
-        assert_eq!(disposition(&a, &[d, revoke], 160).status, GateStatus::Fail);
+        assert_eq!(disposition(&a, &[d, revoke], 160, false).status, GateStatus::Fail);
     }
 
     #[test]

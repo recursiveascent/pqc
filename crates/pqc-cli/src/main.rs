@@ -17,15 +17,19 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json]
+const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [--strict]
 
   Checks this machine (SSH keys and server, authorized_keys, known_hosts,
   trust store) and any hosts you name. Only name hosts you own or are
   authorized to assess. Run with sudo to include every account and sshd's
   effective configuration. Results are kept so each run shows what changed.
 
+  Exit 0 when nothing you can fix now fails. Items waiting on others (servers
+  pinned in known_hosts, trust-store roots) do not fail the exit code unless
+  --strict is given.
+
 advanced: pqc [--db PATH] COMMAND
-  check    [HOST[:PORT] ...] [--profile PROFILE] [--json]
+  check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--strict]
   scan     --inventory FILE|@HASH [--target ID] [--active] [--profile PROFILE] [--request-id ID]
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
@@ -89,7 +93,7 @@ struct Args {
     flags: BTreeMap<String, String>,
 }
 
-const BOOL_FLAGS: &[&str] = &["--active", "--public", "--json"];
+const BOOL_FLAGS: &[&str] = &["--active", "--public", "--json", "--strict"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
@@ -259,13 +263,13 @@ fn gate_exit(status: GateStatus) -> i32 {
 }
 
 /// Stored snapshot, its assessment under `profile`, and the gate at `as_of`.
-fn scan_result(store: &Store, id: i64, profile: Profile, as_of: i64) -> Result<Ok_, Fail> {
+fn scan_result(store: &Store, id: i64, profile: Profile, as_of: i64, strict: bool) -> Result<Ok_, Fail> {
     let policy = Policy::embedded();
     let s = store.snapshot(id)?;
     let a = store
         .assessment(id, profile, &policy.hash)?
         .ok_or_else(|| invalid("NOT_EVALUATED", "snapshot has no assessment for this profile and policy"))?;
-    let gate = disposition(&a, &store.decisions(profile, &policy.hash)?, as_of);
+    let gate = disposition(&a, &store.decisions(profile, &policy.hash)?, as_of, strict);
     Ok(Ok_ {
         exit: gate_exit(gate.status),
         data: json!({"snapshot": s.snapshot, "assessment": a, "gate": gate}),
@@ -275,7 +279,8 @@ fn scan_result(store: &Store, id: i64, profile: Profile, as_of: i64) -> Result<O
 }
 
 fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--inventory", "--target", "--active", "--public", "--profile", "--request-id"])?;
+    let a = Args::parse(raw, &["--inventory", "--target", "--active", "--public", "--profile", "--request-id", "--strict"])?;
+    let strict = a.has("--strict");
     if !a.pos.is_empty() {
         return Err(invalid("USAGE", "scan takes no positional arguments"));
     }
@@ -310,7 +315,7 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     };
     let replay = |store: &Store| -> Result<Option<Ok_>, Fail> {
         match store.request(&request_id)? {
-            Some((id, h)) if h == request_hash => scan_result(store, id, profile, now()).map(Some),
+            Some((id, h)) if h == request_hash => scan_result(store, id, profile, now(), strict).map(Some),
             Some(_) => Err(invalid("REQUEST_ID_CONFLICT", "request id reused with different inputs")),
             None => Ok(None),
         }
@@ -335,7 +340,7 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let assessment = evaluate(&snap, policy, profile);
     let captured_at = now();
     let id = store.commit_scan(&request_id, &request_hash, captured_at, &inv, &plan, &snap, &assessment)?;
-    scan_result(&store, id, profile, captured_at)
+    scan_result(&store, id, profile, captured_at, strict)
 }
 
 fn state_of(db: &Path) -> &Path {
@@ -358,7 +363,7 @@ fn acquire_lock(db: &Path) -> Result<File, Fail> {
 }
 
 fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--profile", "--json"])?;
+    let a = Args::parse(raw, &["--profile", "--json", "--strict"])?;
     let profile = match a.get("--profile") {
         Some(p) => parse_profile(p, "--profile")?,
         None => Profile::ImmediateHybrid,
@@ -394,7 +399,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let request_hash = hash("pqc/request/v1", &("check", &inv, profile));
     let mut store = Store::open(db)?;
     let id = store.commit_scan(&request_id, &request_hash, captured_at, &inv, &plan, &snap, &assessment)?;
-    let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, captured_at);
+    let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, captured_at, a.has("--strict"));
     let rep = report(&snap, &assessment);
 
     let since = match store.previous(id, &plan.targets)? {
@@ -509,13 +514,18 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
         GateStatus::Fail => red("FAIL"),
         GateStatus::Partial => "INCOMPLETE (some required checks could not run)".to_string(),
     };
+    let waiting = count(Category::WaitingOnOthers);
+    let waiting_note = match (waiting, gate.strict) {
+        (0, _) => String::new(),
+        (_, true) => format!(", {waiting} waiting on others (counted: --strict)"),
+        (_, false) => format!(", {waiting} waiting on others (not counted; --strict counts them)"),
+    };
     let _ = writeln!(
         o,
-        "\n{} {result}: {} to fix now, {} to fix soon, {} waiting on others. {} item(s) already OK or acceptable for now.",
+        "\n{} {result}: {} to fix now, {} to fix soon{waiting_note}. {} item(s) already OK or acceptable for now.",
         bold("Result:"),
         count(Category::FixNow),
         count(Category::FixSoon),
-        count(Category::WaitingOnOthers),
         r.ok,
     );
     let _ = writeln!(o, "Saved as check #{id}. JSON for scripts and agents: `pqc --json`.");
@@ -523,12 +533,12 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
 }
 
 fn evaluate_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--snapshot", "--profile"])?;
+    let a = Args::parse(raw, &["--snapshot", "--profile", "--strict"])?;
     let (id, profile) = (a.int("--snapshot")?, a.profile("--profile")?);
     let mut store = Store::open(db)?;
     let s = store.snapshot(id)?;
     store.save_assessment(id, &evaluate(&s.snapshot, Policy::embedded(), profile))?;
-    scan_result(&store, id, profile, now()).map(|mut r| {
+    scan_result(&store, id, profile, now(), a.has("--strict")).map(|mut r| {
         r.data = json!({"assessment": r.data["assessment"].take(), "gate": r.data["gate"].take()});
         r
     })
@@ -542,7 +552,7 @@ fn as_of(a: &Args) -> Result<i64, Fail> {
 }
 
 fn show(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--as-of"])?;
+    let a = Args::parse(raw, &["--as-of", "--strict"])?;
     let store = Store::open(db)?;
     let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let num = |s: &str| s.parse::<i64>().map_err(|_| invalid("USAGE", "snapshot id must be an integer"));
@@ -555,7 +565,7 @@ fn show(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
             (serde_json::to_value(&s.snapshot).expect("serializable"), meta)
         }
         ["assessment", n, p] => {
-            let r = scan_result(&store, num(n)?, parse_profile(p, "profile")?, as_of(&a)?)?;
+            let r = scan_result(&store, num(n)?, parse_profile(p, "profile")?, as_of(&a)?, a.has("--strict"))?;
             (json!({"assessment": r.data["assessment"], "gate": r.data["gate"]}), r.meta)
         }
         _ => return Err(invalid("USAGE", "show (inventory | history | snapshot N | assessment N PROFILE)")),

@@ -25,6 +25,15 @@ pub enum Role {
     Software,
 }
 
+impl Role {
+    /// Trust this machine extends to keys other parties control (servers
+    /// pinned in known_hosts, trust-store anchors). Fixing them starts with
+    /// someone else, so they do not block the gate unless strict.
+    pub fn depends_on_others(self) -> bool {
+        matches!(self, Role::SshKnownHost | Role::SshHostCa | Role::X509Anchor)
+    }
+}
+
 /// How a key relates to the relying party that would accept it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

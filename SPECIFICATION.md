@@ -56,7 +56,8 @@ Define evaluation rules against three explicit, selectable target profiles:
    - Deterministic, versioned JSON/JSONL output on `stdout` (human logs strictly on `stderr`), documented non-zero exit codes (e.g., policy fail vs. runtime error vs. partial scan), idempotent subcommands.
    - Deterministic **Remediation Prompt Packet Generator**: renders parameterized, template-driven prompts (no LLM required) containing exact target host, observed algorithm/version evidence, target state, verification command to re-run this tool, and rollback warning.
 6. **Responsible Use & Authorization Guardrails:**
-   - Active network scanning MUST require explicit target scope declaration (e.g., inventory file or explicit `--i-own-or-have-permission` / scope allowlist), strict per-host concurrency and rate limits, and zero exploitation/fuzzing payloads (protocol handshakes only).
+   - Assume operator good intent. Naming a host (on the command line or in an inventory file) is the authorization to probe it; no confirmation prompt or permission flag is required. The tool itself never chooses network targets beyond the local machine's own listeners: no discovery by certificate name, range expansion, or port sweeping.
+   - Active probing MUST still enforce strict per-host concurrency and rate limits and send zero exploitation/fuzzing payloads (protocol handshakes only).
 
 ---
 

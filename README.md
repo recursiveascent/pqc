@@ -20,7 +20,9 @@ check. Piped (or with `--json`) it prints one JSON response for scripts and agen
 are stored under `~/Library/Application Support/pqc` (macOS) or `~/.local/state/pqc`.
 
 Exit codes: 0 pass, 2 invalid request, 3 something needs fixing, 4 some required checks could
-not run, 5 runtime/storage error, 6 another run holds the network lock (retry).
+not run, 5 runtime/storage error, 6 another run holds the network lock (retry). Items waiting on
+others (servers pinned in `known_hosts`, trust-store roots) are reported but do not affect the
+exit code; `--strict` makes them count.
 
 Profiles (`--profile`): `IMMEDIATE_HYBRID` (default), `CNSA_2_0_STRICT`, `STOPGAP_NO_256_ECC`.
 

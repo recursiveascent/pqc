@@ -407,7 +407,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile) -> Issue {
     let (severity, conditional) = sevs.iter().min_by_key(|(s, c)| (rank(*s), *c)).copied().unwrap_or((Some(Tier::P3), true));
     let urgent = matches!(severity, Some(Tier::P0 | Tier::P1));
     let category = match kind {
-        Kind::KnownHosts(_) | Kind::TrustStore(_) => Category::WaitingOnOthers,
+        _ if fs.iter().all(|f| f.role.depends_on_others()) => Category::WaitingOnOthers,
         Kind::OwnKeys if urgent => Category::FixNow,
         Kind::HostKeyFiles | Kind::Certificates | Kind::OwnKeys => Category::CheckManually,
         _ if fs.iter().any(|f| blocks(f.verdict, profile) && matches!(f.severity, Some(Tier::P0 | Tier::P1))) => Category::FixNow,
