@@ -7,6 +7,7 @@
 pub mod collect;
 pub mod discover;
 pub mod evidence;
+pub mod html;
 pub mod packet;
 pub mod policy;
 pub mod report;

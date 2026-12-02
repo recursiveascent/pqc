@@ -5,6 +5,7 @@
 
 use crate::discover::LOCAL_ID;
 use crate::evidence::{Binding, Facts, Reason, Role, Snapshot};
+pub use crate::html::{HtmlOptions, SinceLast, render_html};
 use crate::policy::{Assessment, Finding, blocks};
 use crate::{H, Profile, Tier, Verdict};
 use serde::Serialize;
@@ -674,6 +675,97 @@ pub fn report(snapshot: &Snapshot, a: &Assessment) -> Report {
     Report { issues, unchecked, unreadable, ok }
 }
 
+/// Format a deterministic, copy-paste-ready remediation prompt for a single
+/// operator issue. Built strictly from sanitized `Issue` fields (local paths,
+/// operator-named hosts, and catalog algorithm names; zero remote text).
+pub fn issue_prompt(issue: &Issue, profile: Profile, snapshot_id: Option<i64>) -> String {
+    issues_prompt(&[issue], profile, snapshot_id, None)
+}
+
+/// Format a deterministic remediation prompt covering all actionable
+/// (`FixNow` and `FixSoon`) issues in a report. Returns `None` when none exist.
+pub fn batch_prompt(
+    r: &Report,
+    profile: Profile,
+    snapshot_id: Option<i64>,
+    targets_label: Option<&str>,
+) -> Option<String> {
+    let actionable: Vec<&Issue> = r
+        .issues
+        .iter()
+        .filter(|i| matches!(i.category, Category::FixNow | Category::FixSoon))
+        .collect();
+    if actionable.is_empty() {
+        return None;
+    }
+    Some(issues_prompt(&actionable, profile, snapshot_id, targets_label))
+}
+
+/// Format a deterministic remediation prompt for one or more selected issues.
+pub fn issues_prompt(
+    issues: &[&Issue],
+    profile: Profile,
+    snapshot_id: Option<i64>,
+    targets_label: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::new();
+    let prof = profile.as_str();
+    let snap = snapshot_id.map(|id| format!(", snapshot #{id}")).unwrap_or_default();
+    let scope = targets_label.filter(|s| !s.is_empty()).map(|s| format!(" on {s}")).unwrap_or_default();
+    if issues.len() == 1 {
+        let _ = writeln!(o, "Remediate this post-quantum cryptography issue{scope} reported by `pqc` (profile: {prof}{snap}).");
+    } else {
+        let _ = writeln!(
+            o,
+            "Remediate these {} post-quantum cryptography issues{scope} reported by `pqc` (profile: {prof}{snap}) in priority order.",
+            issues.len()
+        );
+    }
+
+    for (idx, item) in issues.iter().enumerate() {
+        let mut sev = severity_word(item.severity).to_uppercase();
+        if item.conditional {
+            sev.push_str(" IF IN USE");
+        }
+        let _ = writeln!(o);
+        if issues.len() == 1 {
+            let _ = writeln!(o, "Issue: [{sev}] {}", item.title);
+        } else {
+            let _ = writeln!(o, "{}. [{sev}] {}", idx + 1, item.title);
+        }
+        if !item.targets.is_empty() {
+            let _ = writeln!(o, "Targets: {}", item.targets.join(", "));
+        }
+        if !item.details.is_empty() {
+            let _ = writeln!(o, "Observed:");
+            for d in &item.details {
+                let _ = writeln!(o, "- {d}");
+            }
+        }
+        if !item.fix.is_empty() {
+            let _ = writeln!(o, "Steps:");
+            for (n, f) in item.fix.iter().enumerate() {
+                let _ = writeln!(o, "{}. {f}", n + 1);
+            }
+        }
+    }
+
+    let _ = writeln!(o, "\nSafety rules:");
+    let _ = writeln!(o, "- Validate configuration syntax (`sshd -t`, `nginx -t`, `apachectl configtest`, etc.) before reloading services, and keep an active admin session open when modifying SSH.");
+    let _ = writeln!(o, "- Add and verify replacement keys or certificates before removing ALL weak entries (leaving any weak key keeps the trust set critical).");
+    let _ = writeln!(o, "- Do not delete OS root CAs or wipe `known_hosts`.");
+    let _ = writeln!(o, "\nVerification:");
+    let _ = writeln!(o, "- Re-run `sudo pqc --profile {prof}` (or `pqc --profile {prof}` if non-root).");
+    if let Some(id) = snapshot_id {
+        let _ = writeln!(
+            o,
+            "- Run `pqc diff --from {id} --to <NEW_SNAPSHOT_ID> --profile {prof}` and confirm the targeted findings report `resolved` (not `unobserved`)."
+        );
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +810,53 @@ mod tests {
         assert_eq!(kex.details[0], "Accepts: curve25519-sha256 (critical)");
         assert!(kex.fix.iter().any(|l| l.contains("KexAlgorithms mlkem768x25519-sha256")));
         assert_eq!(r.ok, 1);
+    }
+
+    #[test]
+    fn builds_deterministic_single_and_batch_agent_prompts() {
+        let p = Policy::embedded();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"this-machine","owner":"o","modes":["local"],"local":{"roots":["/x"]}},
+                {"id":"this-machine-ssh-22","owner":"o","modes":["active"],"endpoint":{"transport":"ssh","host":"127.0.0.1","port":22,"allowed_ips":["127.0.0.1"]}}]}"#,
+        )
+        .unwrap();
+        let mut ev = Evidence::default();
+        let ak = context("file", &["/x/authorized_keys"]);
+        ev.observe("this-machine", &ak, "/x/authorized_keys:3", Role::SshUserAuth, Facts::Key {
+            algorithm: "ssh-key:ssh-ed25519".into(), bits: None, fingerprint: "f0".into(), binding: Binding::Accepted, set: Some(ak.clone()),
+        });
+        let kh = context("file", &["/x/known_hosts"]);
+        ev.observe("this-machine", &kh, "/x/known_hosts:1", Role::SshKnownHost, Facts::Key {
+            algorithm: "ssh-key:ssh-ed25519".into(), bits: None, fingerprint: "k".into(), binding: Binding::Accepted, set: Some("h1".into()),
+        });
+        let ep = context("ssh-endpoint", &["127.0.0.1:22"]);
+        for alg in ["ssh-kex:mlkem768x25519-sha256", "ssh-kex:curve25519-sha256"] {
+            ev.observe("this-machine-ssh-22", &ep, "127.0.0.1:22", Role::SshKex, Facts::Offer {
+                row: "ssh-kexinit".into(), axis: Axis::Kex, offered: vec![], selected: Some(alg.into()), outcome: Outcome::Advertised,
+            });
+        }
+        let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets.clone(), ev);
+        let r = report(&snap, &evaluate(&snap, p, Profile::ImmediateHybrid));
+
+        let single = issue_prompt(&r.issues[0], Profile::ImmediateHybrid, Some(4));
+        assert_eq!(single, issue_prompt(&r.issues[0], Profile::ImmediateHybrid, Some(4)));
+        assert!(single.contains("profile: IMMEDIATE_HYBRID, snapshot #4"));
+        assert!(single.contains("Issue: [CRITICAL]"));
+        assert!(single.contains("Observed:"));
+        assert!(single.contains("Steps:"));
+        assert!(single.contains("Safety rules:"));
+        assert!(single.contains("sudo pqc --profile IMMEDIATE_HYBRID"));
+        assert!(single.contains("pqc diff --from 4 --to <NEW_SNAPSHOT_ID> --profile IMMEDIATE_HYBRID"));
+
+        // Batch prompt includes FixNow/FixSoon issues and excludes WaitingOnOthers (known_hosts).
+        let batch = batch_prompt(&r, Profile::ImmediateHybrid, Some(4), Some("this machine")).expect("batch prompt");
+        assert!(batch.contains("these 2 post-quantum cryptography issues on this machine"));
+        assert!(batch.contains("/x/authorized_keys"));
+        assert!(batch.contains("SSH server on this machine"));
+        assert!(!batch.contains("/x/known_hosts"));
+
+        // Passing report produces no batch prompt.
+        let empty = Report { issues: vec![], unchecked: vec![], unreadable: 0, ok: 5 };
+        assert!(batch_prompt(&empty, Profile::ImmediateHybrid, Some(1), None).is_none());
     }
 }

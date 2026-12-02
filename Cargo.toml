@@ -1,3 +1,12 @@
 [workspace]
 resolver = "3"
 members = ["crates/pqc-core", "crates/pqc-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/recursiveascent/pqc"
+homepage = "https://github.com/recursiveascent/pqc"
+keywords = ["post-quantum", "pqc", "cryptography", "ssh", "tls"]
+categories = ["command-line-utilities", "cryptography"]

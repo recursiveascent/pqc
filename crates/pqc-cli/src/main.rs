@@ -6,7 +6,7 @@
 use pqc_core::evidence::Snapshot;
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
-use pqc_core::report::{Category, Report, report, severity_word};
+use pqc_core::report::{Category, HtmlOptions, Report, SinceLast, batch_prompt, issues_prompt, render_html, report, severity_word};
 use pqc_core::scope::{Inventory, ScopeError};
 use pqc_core::store::{DecisionInput, Store, StoreError};
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
@@ -17,7 +17,9 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [--strict]
+const SKILL: &str = include_str!("../../../skills/pqc/SKILL.md");
+
+const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict]
 
   Checks this machine (SSH keys and server, authorized_keys, known_hosts,
   trust store) and any hosts you name. Only name hosts you own or are
@@ -29,15 +31,20 @@ const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [
   --strict is given.
 
 advanced: pqc [--db PATH] COMMAND
-  check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--strict]
+  check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict]
+  report   [--snapshot N] [--profile PROFILE] [--strict] [--as-of UNIX_SECONDS] [--output FILE]
+  prompt   [ISSUE_NUM ...] [--snapshot N] [--profile PROFILE]
   scan     --inventory FILE|@HASH [--target ID] [--active] [--profile PROFILE] [--request-id ID]
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
   diff     --from N --to N --profile PROFILE
   decision --input FILE
   packet   --snapshot N --profile PROFILE --target ID --finding HASH
+  skill    print the embedded agent skill (skills/pqc/SKILL.md)
+  version  print the pqc version (-V, --version)
 profiles: IMMEDIATE_HYBRID (default), CNSA_2_0_STRICT, STOPGAP_NO_256_ECC";
 
+#[derive(Debug)]
 struct Fail {
     code: &'static str,
     exit: i32,
@@ -222,10 +229,32 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         }
         i += 2;
     }
-    const COMMANDS: &[&str] = &["check", "scan", "evaluate", "show", "diff", "decision", "packet"];
+    const COMMANDS: &[&str] = &["check", "report", "prompt", "scan", "evaluate", "show", "diff", "decision", "packet"];
     if matches!(raw.get(i).map(String::as_str), Some("help" | "-h" | "--help")) {
         eprintln!("{USAGE}");
         std::process::exit(0);
+    }
+    if matches!(raw.get(i).map(String::as_str), Some("version" | "-V" | "--version")) {
+        if raw.len() == i + 1 {
+            let v = env!("CARGO_PKG_VERSION");
+            return (
+                "version".into(),
+                Ok(Ok_ {
+                    exit: 0,
+                    data: json!({"version": v}),
+                    meta: Meta::default(),
+                    text: Some(format!("pqc {v}\n")),
+                }),
+            );
+        }
+        return ("version".into(), Err(invalid("USAGE", "version takes no arguments")));
+    }
+    if raw.get(i).map(String::as_str) == Some("skill") {
+        if raw.len() == i + 1 {
+            print!("{SKILL}");
+            std::process::exit(0);
+        }
+        return ("skill".into(), Err(invalid("USAGE", "skill takes no arguments")));
     }
     // `pqc` and `pqc HOST...` mean `pqc check ...`.
     let (op, rest) = match raw.get(i) {
@@ -242,6 +271,8 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         }
         match op.as_str() {
             "check" => check(&db, rest),
+            "report" => report_cmd(&db, rest),
+            "prompt" => prompt_cmd(&db, rest),
             "scan" => scan(&db, rest),
             "evaluate" => evaluate_cmd(&db, rest),
             "show" => show(&db, rest),
@@ -362,8 +393,61 @@ fn acquire_lock(db: &Path) -> Result<File, Fail> {
     Ok(f)
 }
 
+fn compute_since_last(
+    store: &Store,
+    id: i64,
+    targets: &[String],
+    assessment: &Assessment,
+    policy: &Policy,
+    profile: Profile,
+) -> Result<Option<SinceLast>, Fail> {
+    match store.previous(id, targets)? {
+        Some((pid, at)) => {
+            let before = evaluate(&store.snapshot(pid)?.snapshot, policy, profile);
+            let bl = |f: &Option<pqc_core::policy::Finding>| f.as_ref().is_some_and(|f| blocks(f.verdict, profile));
+            let changes = diff(&before, assessment);
+            let count = |p: &dyn Fn(&pqc_core::policy::DiffEntry) -> bool| changes.iter().filter(|c| p(c)).count();
+            Ok(Some(SinceLast {
+                snapshot_id: pid,
+                captured_at: at,
+                fixed: count(&|c| bl(&c.before) && !bl(&c.after) && c.change != pqc_core::policy::Change::Unobserved),
+                new: count(&|c| bl(&c.after) && !bl(&c.before)),
+                unobserved: count(&|c| bl(&c.before) && c.change == pqc_core::policy::Change::Unobserved),
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn write_html_file(path: &str, html: &str) -> Result<(), Fail> {
+    fs::write(path, html).map_err(|e| Fail {
+        code: "STORAGE_ERROR",
+        exit: 5,
+        retryable: false,
+        field: None,
+        detail: format!("could not write {path}: {e}"),
+    })
+}
+
+fn target_labels(snapshot: &Snapshot) -> Vec<String> {
+    let mut labels = vec![];
+    for t in &snapshot.targets {
+        let lbl = if t.id == discover::LOCAL_ID || t.id.starts_with(&format!("{}-", discover::LOCAL_ID)) {
+            "this machine".to_string()
+        } else if let Some(ep) = &t.endpoint {
+            ep.host.clone()
+        } else {
+            t.id.clone()
+        };
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+    labels
+}
+
 fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--profile", "--json", "--strict"])?;
+    let a = Args::parse(raw, &["--profile", "--json", "--strict", "--html"])?;
     let profile = match a.get("--profile") {
         Some(p) => parse_profile(p, "--profile")?,
         None => Profile::ImmediateHybrid,
@@ -402,29 +486,159 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, captured_at, a.has("--strict"));
     let rep = report(&snap, &assessment);
 
-    let since = match store.previous(id, &plan.targets)? {
-        Some((pid, at)) => {
-            let before = evaluate(&store.snapshot(pid)?.snapshot, policy, profile);
-            let bl = |f: &Option<pqc_core::policy::Finding>| f.as_ref().is_some_and(|f| blocks(f.verdict, profile));
-            let changes = diff(&before, &assessment);
-            let count = |p: &dyn Fn(&pqc_core::policy::DiffEntry) -> bool| changes.iter().filter(|c| p(c)).count();
-            Some(json!({
-                "snapshot_id": pid,
-                "captured_at": at,
-                "fixed": count(&|c| bl(&c.before) && !bl(&c.after) && c.change != pqc_core::policy::Change::Unobserved),
-                "new": count(&|c| bl(&c.after) && !bl(&c.before)),
-                "unobserved": count(&|c| bl(&c.before) && c.change == pqc_core::policy::Change::Unobserved),
-            }))
-        }
-        None => None,
-    };
+    let since_last = compute_since_last(&store, id, &plan.targets, &assessment, policy, profile)?;
+    if let Some(html_path) = a.get("--html") {
+        let mut checked = vec!["this machine".to_string()];
+        checked.extend(hosts.iter().cloned());
+        let html = render_html(
+            &snap,
+            &assessment,
+            &rep,
+            &gate,
+            &HtmlOptions {
+                snapshot_id: id,
+                captured_at,
+                targets_label: &checked,
+                notes: &disc.notes,
+                since_last: since_last.clone(),
+            },
+        );
+        write_html_file(html_path, &html)?;
+        eprintln!("pqc: wrote HTML report to {html_path}");
+    }
+    let since = since_last.map(|s| {
+        json!({
+            "snapshot_id": s.snapshot_id,
+            "captured_at": s.captured_at,
+            "fixed": s.fixed,
+            "new": s.new,
+            "unobserved": s.unobserved,
+        })
+    });
+    let mut checked = vec!["this machine".to_string()];
+    checked.extend(hosts.iter().cloned());
+    let checked_label = checked.join(", ");
+    let agent_prompt = batch_prompt(&rep, profile, Some(id), Some(&checked_label));
     let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &hosts, id, captured_at));
     Ok(Ok_ {
         exit: gate_exit(gate.status),
-        data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment}),
+        data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment, "agent_prompt": agent_prompt}),
         meta: Meta { snapshot_id: Some(id), captured_at: Some(captured_at), as_of: Some(captured_at), request_id: Some(request_id) },
         text,
     })
+}
+
+fn report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--snapshot", "--profile", "--strict", "--as-of", "--output"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "report takes no positional arguments"));
+    }
+    let profile = match a.get("--profile") {
+        Some(p) => parse_profile(p, "--profile")?,
+        None => Profile::ImmediateHybrid,
+    };
+    let strict = a.has("--strict");
+    let at = as_of(&a)?;
+    let store = Store::open(db)?;
+    let id = match a.get("--snapshot") {
+        Some(_) => a.int("--snapshot")?,
+        None => store
+            .history()?
+            .last()
+            .map(|e| e.snapshot_id)
+            .ok_or_else(|| invalid("SNAPSHOT_NOT_FOUND", "no saved snapshots; run `pqc` first"))?,
+    };
+    let policy = Policy::embedded();
+    let s = store.snapshot(id)?;
+    let assessment = evaluate(&s.snapshot, policy, profile);
+    let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, at, strict);
+    let rep = report(&s.snapshot, &assessment);
+    let since_last = compute_since_last(&store, id, &s.plan.targets, &assessment, policy, profile)?;
+    let labels = target_labels(&s.snapshot);
+    let html = render_html(
+        &s.snapshot,
+        &assessment,
+        &rep,
+        &gate,
+        &HtmlOptions {
+            snapshot_id: id,
+            captured_at: s.captured_at,
+            targets_label: &labels,
+            notes: &[],
+            since_last,
+        },
+    );
+    let meta = Meta {
+        snapshot_id: Some(id),
+        captured_at: Some(s.captured_at),
+        as_of: Some(at),
+        request_id: Some(s.request_id),
+    };
+    if let Some(path) = a.get("--output") {
+        write_html_file(path, &html)?;
+        eprintln!("pqc: wrote HTML report to {path}");
+        Ok(Ok_ {
+            data: json!({"path": path, "snapshot_id": id, "profile": profile, "gate": gate.status}),
+            exit: 0,
+            meta,
+            text: None,
+        })
+    } else {
+        Ok(Ok_ { data: Value::Null, exit: 0, meta, text: Some(html) })
+    }
+}
+
+fn prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--snapshot", "--profile"])?;
+    let profile = match a.get("--profile") {
+        Some(p) => parse_profile(p, "--profile")?,
+        None => Profile::ImmediateHybrid,
+    };
+    let store = Store::open(db)?;
+    let id = match a.get("--snapshot") {
+        Some(_) => a.int("--snapshot")?,
+        None => store
+            .history()?
+            .last()
+            .map(|e| e.snapshot_id)
+            .ok_or_else(|| invalid("SNAPSHOT_NOT_FOUND", "no saved snapshots; run `pqc` first"))?,
+    };
+    let policy = Policy::embedded();
+    let s = store.snapshot(id)?;
+    let assessment = evaluate(&s.snapshot, policy, profile);
+    let rep = report(&s.snapshot, &assessment);
+    let labels = target_labels(&s.snapshot).join(", ");
+    let text = if a.pos.is_empty() {
+        batch_prompt(&rep, profile, Some(id), Some(&labels))
+            .ok_or_else(|| invalid("NO_ACTIONABLE_ISSUES", "no actionable issues to remediate under this profile"))?
+    } else {
+        let mut selected = vec![];
+        let mut seen = vec![];
+        for arg in &a.pos {
+            let n: usize = arg
+                .parse()
+                .ok()
+                .filter(|&n| n >= 1 && n <= rep.issues.len())
+                .ok_or_else(|| {
+                    invalid(
+                        "INVALID_ISSUE",
+                        format!("issue '{arg}' out of range (valid: 1..={})", rep.issues.len()),
+                    )
+                })?;
+            if !seen.contains(&n) {
+                seen.push(n);
+                selected.push(&rep.issues[n - 1]);
+            }
+        }
+        issues_prompt(&selected, profile, Some(id), Some(&labels))
+    };
+    let meta = Meta {
+        snapshot_id: Some(id),
+        captured_at: Some(s.captured_at),
+        as_of: Some(s.captured_at),
+        request_id: Some(s.request_id),
+    };
+    Ok(Ok_ { data: Value::Null, exit: 0, meta, text: Some(text) })
 }
 
 fn ago(secs: i64) -> String {
@@ -529,6 +743,17 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
         r.ok,
     );
     let _ = writeln!(o, "Saved as check #{id}. JSON for scripts and agents: `pqc --json`.");
+    let checked_label = checked.join(", ");
+    if let Some(prompt) = batch_prompt(r, profile, Some(id), Some(&checked_label)) {
+        let _ = writeln!(
+            o,
+            "\n{} (copy for your coding agent; single issue: `pqc prompt <N>`)",
+            bold("AGENT PROMPT")
+        );
+        let _ = writeln!(o, "---");
+        o.push_str(&prompt);
+        let _ = writeln!(o, "---");
+    }
     o
 }
 
@@ -628,4 +853,265 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         meta: Meta { snapshot_id: Some(id), captured_at: Some(s.captured_at), ..Meta::default() },
         text: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pqc_core::evidence::{Binding, Check, Evidence, Facts, Reason, Role, context};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "pqc-cli-test-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn seed_snapshot(store: &mut Store, req_id: &str, captured_at: i64, alg: &str) -> i64 {
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"this-machine","owner":"ops","modes":["local"],"local":{"roots":["/x"]}}]}"#,
+        )
+        .unwrap();
+        let policy = Policy::embedded();
+        let plan = scope::plan(&inv, None, false, &policy.hash).unwrap();
+        let mut ev = Evidence::default();
+        let ak = context("file", &["/x/authorized_keys"]);
+        ev.cover("this-machine", &ak, "/x/authorized_keys", Check::FileRead, true, true, Reason::Ok);
+        ev.observe(
+            "this-machine",
+            &ak,
+            "/x/authorized_keys:1",
+            Role::SshUserAuth,
+            Facts::Key {
+                algorithm: alg.into(),
+                bits: None,
+                fingerprint: format!("fp-{alg}"),
+                binding: Binding::Accepted,
+                set: Some(ak.clone()),
+            },
+        );
+        let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), ev);
+        let a = evaluate(&snap, policy, Profile::ImmediateHybrid);
+        let req_hash = hash("pqc/request/v1", &(req_id, &inv));
+        store.commit_scan(req_id, &req_hash, captured_at, &inv, &plan, &snap, &a).unwrap()
+    }
+
+    #[test]
+    fn report_cmd_renders_latest_snapshot_to_stdout() {
+        let dir = temp_dir("stdout");
+        let db = dir.join("pqc.db");
+        let mut store = Store::open(&db).unwrap();
+        seed_snapshot(&mut store, "r1", 1_796_250_000, "ssh-key:ssh-ed25519");
+        drop(store);
+
+        let args = vec!["--db".into(), db.display().to_string(), "report".into()];
+        let (op, res) = run(&args);
+        assert_eq!(op, "report");
+        let ok = res.expect("report succeeds");
+        assert_eq!(ok.exit, 0);
+        let html = ok.text.expect("HTML printed to stdout");
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("FAIL"));
+        assert!(html.contains("/x/authorized_keys"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_cmd_writes_output_file_with_delta_and_profile() {
+        let dir = temp_dir("file");
+        let db = dir.join("pqc.db");
+        let out = dir.join("report.html");
+        let mut store = Store::open(&db).unwrap();
+        seed_snapshot(&mut store, "r1", 1_796_250_000, "ssh-key:ssh-ed25519");
+        let id2 = seed_snapshot(&mut store, "r2", 1_796_253_600, "ssh-key:ecdsa-sha2-nistp384");
+        drop(store);
+
+        let args = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "report".into(),
+            "--snapshot".into(),
+            id2.to_string(),
+            "--output".into(),
+            out.display().to_string(),
+        ];
+        let (op, res) = run(&args);
+        assert_eq!(op, "report");
+        let ok = res.expect("report --output succeeds");
+        assert_eq!(ok.exit, 0);
+        assert!(ok.text.is_none());
+        assert_eq!(ok.data["snapshot_id"], id2);
+        let html = fs::read_to_string(&out).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("PASS"));
+        assert!(html.contains("Since check #1"));
+        assert!(html.contains("2 fixed"));
+
+        // Re-render the same snapshot under strict CNSA 2.0: P-384 fails there.
+        let args_strict = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "report".into(),
+            "--snapshot".into(),
+            id2.to_string(),
+            "--profile".into(),
+            "CNSA_2_0_STRICT".into(),
+        ];
+        let (_, res_strict) = run(&args_strict);
+        let html_strict = res_strict.expect("strict report succeeds").text.expect("stdout HTML");
+        assert!(html_strict.contains("CNSA_2_0_STRICT"));
+        assert!(html_strict.contains("FAIL"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_cmd_errors_on_empty_store() {
+        let dir = temp_dir("empty");
+        let db = dir.join("pqc.db");
+        let _ = Store::open(&db).unwrap();
+
+        let args = vec!["--db".into(), db.display().to_string(), "report".into()];
+        let (op, res) = run(&args);
+        assert_eq!(op, "report");
+        let err = res.err().expect("empty store fails");
+        assert_eq!(err.code, "SNAPSHOT_NOT_FOUND");
+        assert_eq!(err.exit, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_accepts_html_flag() {
+        let dir = temp_dir("check-html-flag");
+        let db = dir.join("pqc.db");
+        let out = dir.join("report.html");
+        // Pass an invalid profile so check stops right after flag parsing without scanning.
+        let args = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "check".into(),
+            "--html".into(),
+            out.display().to_string(),
+            "--profile".into(),
+            "NOT_A_PROFILE".into(),
+        ];
+        let (op, res) = run(&args);
+        assert_eq!(op, "check");
+        let err = res.err().expect("invalid profile fails");
+        assert_eq!(err.code, "INVALID_REQUEST");
+        assert_eq!(err.field, Some("--profile"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cmd_outputs_batch_and_single_issue_prompts() {
+        let dir = temp_dir("prompt");
+        let db = dir.join("pqc.db");
+        let mut store = Store::open(&db).unwrap();
+        let id1 = seed_snapshot(&mut store, "r1", 1_796_250_000, "ssh-key:ssh-ed25519");
+        let id2 = seed_snapshot(&mut store, "r2", 1_796_253_600, "ssh-key:ecdsa-sha2-nistp384");
+        drop(store);
+
+        // Batch prompt on failing snapshot #1.
+        let args = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "--snapshot".into(),
+            id1.to_string(),
+        ];
+        let (op, res) = run(&args);
+        assert_eq!(op, "prompt");
+        let text = res.expect("prompt succeeds").text.expect("plain text prompt");
+        assert!(text.contains("/x/authorized_keys"));
+        assert!(text.contains("pqc diff --from 1 --to <NEW_SNAPSHOT_ID> --profile IMMEDIATE_HYBRID"));
+
+        // Single issue #1.
+        let args_one = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "1".into(),
+            "--snapshot".into(),
+            id1.to_string(),
+        ];
+        let (_, res_one) = run(&args_one);
+        let text_one = res_one.expect("prompt 1 succeeds").text.expect("plain text prompt");
+        assert!(text_one.contains("Issue: [CRITICAL]"));
+
+        // Out-of-range issue number fails with INVALID_ISSUE.
+        let args_bad = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "99".into(),
+            "--snapshot".into(),
+            id1.to_string(),
+        ];
+        let (_, res_bad) = run(&args_bad);
+        let err_bad = res_bad.err().expect("invalid issue fails");
+        assert_eq!(err_bad.code, "INVALID_ISSUE");
+        assert_eq!(err_bad.exit, 2);
+
+        // Latest snapshot #2 passes -> NO_ACTIONABLE_ISSUES.
+        let args_pass = vec![
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "--snapshot".into(),
+            id2.to_string(),
+        ];
+        let (_, res_pass) = run(&args_pass);
+        let err_pass = res_pass.err().expect("passing snapshot has no prompt");
+        assert_eq!(err_pass.code, "NO_ACTIONABLE_ISSUES");
+        assert_eq!(err_pass.exit, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_includes_agent_prompt_only_when_actionable() {
+        let dir = temp_dir("render-prompt");
+        let db = dir.join("pqc.db");
+        let mut store = Store::open(&db).unwrap();
+        let id_fail = seed_snapshot(&mut store, "r1", 1_796_250_000, "ssh-key:ssh-ed25519");
+        let id_pass = seed_snapshot(&mut store, "r2", 1_796_253_600, "ssh-key:ecdsa-sha2-nistp384");
+        let policy = Policy::embedded();
+
+        let s_fail = store.snapshot(id_fail).unwrap();
+        let a_fail = evaluate(&s_fail.snapshot, policy, Profile::ImmediateHybrid);
+        let g_fail = disposition(&a_fail, &[], 1_796_250_000, false);
+        let r_fail = report(&s_fail.snapshot, &a_fail);
+        let out_fail = render(&r_fail, &g_fail, None, &[], Profile::ImmediateHybrid, &[], id_fail, 1_796_250_000);
+        assert!(out_fail.contains("AGENT PROMPT"));
+        assert!(out_fail.contains("pqc prompt <N>"));
+        assert!(out_fail.contains("Remediate this post-quantum cryptography issue"));
+
+        let s_pass = store.snapshot(id_pass).unwrap();
+        let a_pass = evaluate(&s_pass.snapshot, policy, Profile::ImmediateHybrid);
+        let g_pass = disposition(&a_pass, &[], 1_796_253_600, false);
+        let r_pass = report(&s_pass.snapshot, &a_pass);
+        let out_pass = render(&r_pass, &g_pass, None, &[], Profile::ImmediateHybrid, &[], id_pass, 1_796_253_600);
+        assert!(!out_pass.contains("AGENT PROMPT"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_flag_returns_pkg_version() {
+        for flag in ["-V", "--version", "version"] {
+            let (op, res) = run(&[flag.into()]);
+            assert_eq!(op, "version");
+            let ok = res.expect("version succeeds");
+            assert_eq!(ok.exit, 0);
+            assert_eq!(ok.text.as_deref(), Some(concat!("pqc ", env!("CARGO_PKG_VERSION"), "\n")));
+        }
+        let (_, bad) = run(&["--version".into(), "extra".into()]);
+        assert_eq!(bad.err().expect("extra arg rejected").code, "USAGE");
+    }
 }
