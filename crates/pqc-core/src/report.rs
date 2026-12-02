@@ -1,0 +1,525 @@
+//! Operator-facing report: findings grouped into issues with plain-language
+//! titles and fix steps. Pure function of snapshot + assessment + gate.
+//! Text here contains only local paths, operator-named hosts, and catalog
+//! algorithm names; no remote-supplied strings are stored anywhere.
+
+use crate::discover::LOCAL_ID;
+use crate::evidence::{Facts, Reason, Role, Snapshot};
+use crate::policy::{Assessment, Finding, blocks};
+use crate::{H, Profile, Tier, Verdict};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Category {
+    FixNow,
+    FixSoon,
+    WaitingOnOthers,
+    CheckManually,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Issue {
+    pub category: Category,
+    pub severity: Option<Tier>,
+    /// Severity applies only if the material is in use somewhere.
+    pub conditional: bool,
+    pub title: String,
+    pub details: Vec<String>,
+    pub fix: Vec<String>,
+    pub targets: Vec<String>,
+    pub findings: Vec<H>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Report {
+    pub issues: Vec<Issue>,
+    /// Required inputs that could not be examined.
+    pub unchecked: Vec<String>,
+    /// Optional files skipped for lack of permission.
+    pub unreadable: usize,
+    /// Findings that pass or are permitted stopgaps.
+    pub ok: usize,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
+enum Kind {
+    SshKex(String),
+    SshHostKeys(String),
+    SshUserKeyTypes(String),
+    AuthorizedKeys(String),
+    OwnKeys,
+    HostKeyFiles,
+    KnownHosts(String),
+    TrustStore(String),
+    Certificates,
+    TlsKex(String),
+    TlsCert(String),
+}
+
+/// Catalog id → name an operator types into a config file.
+pub fn alg_name(id: &str) -> String {
+    let (ns, v) = id.split_once(':').unwrap_or(("", id));
+    let s = match (ns, v) {
+        ("UNKNOWN", _) => "unrecognized algorithm",
+        ("tls-group", "4588") => "X25519MLKEM768",
+        ("tls-group", "4589") => "SecP384r1MLKEM1024",
+        ("tls-group", "4587") => "SecP256r1MLKEM768",
+        ("tls-group", "512") => "MLKEM512",
+        ("tls-group", "513") => "MLKEM768",
+        ("tls-group", "514") => "MLKEM1024",
+        ("tls-group", "23") => "P-256",
+        ("tls-group", "24") => "P-384",
+        ("tls-group", "25") => "P-521",
+        ("tls-group", "29") => "X25519",
+        ("tls-group", "30") => "X448",
+        ("tls-group", _) => "finite-field DH",
+        ("tls-version", "768") => "SSL 3.0",
+        ("tls-version", "769") => "TLS 1.0",
+        ("tls-version", "770") => "TLS 1.1",
+        ("tls-version", "771") => "TLS 1.2",
+        ("tls-version", "772") => "TLS 1.3",
+        ("x509-ec", "1.2.840.10045.3.1.7") => "ECDSA P-256",
+        ("x509-ec", "1.3.132.0.34") => "ECDSA P-384",
+        ("x509-ec", "1.3.132.0.35") => "ECDSA P-521",
+        ("x509-ec", "1.3.132.0.10") => "ECDSA secp256k1",
+        ("x509-spki", "1.3.101.112") => "Ed25519",
+        ("x509-spki", "1.3.101.113") => "Ed448",
+        ("x509-spki", "1.2.840.10040.4.1") => "DSA",
+        ("x509-spki", "2.16.840.1.101.3.4.3.17") => "ML-DSA-44",
+        ("x509-spki", "2.16.840.1.101.3.4.3.18") => "ML-DSA-65",
+        ("x509-spki", "2.16.840.1.101.3.4.3.19") => "ML-DSA-87",
+        ("x509-spki", _) => "RSA",
+        _ => v,
+    };
+    s.to_string()
+}
+
+fn finding_name(f: &Finding) -> String {
+    let base = f.algorithm.as_deref().map(alg_name).unwrap_or_default();
+    match f.rule.as_str() {
+        "AUTH_RSA_2048" => format!("{base} (2048-bit)"),
+        "AUTH_RSA_UNDERSIZED" => format!("{base} (under 2048-bit)"),
+        "AUTH_SSH_RSA_SHA1" => format!("{base} (SHA-1 signatures)"),
+        _ => base,
+    }
+}
+
+pub fn severity_word(s: Option<Tier>) -> &'static str {
+    match s {
+        Some(Tier::P0) => "critical",
+        Some(Tier::P1) => "high",
+        Some(Tier::P2) => "medium",
+        Some(Tier::P3) => "info",
+        None => "not allowed by profile",
+    }
+}
+
+fn rank(s: Option<Tier>) -> u8 {
+    match s {
+        Some(Tier::P0) => 0,
+        Some(Tier::P1) => 1,
+        None => 2,
+        Some(Tier::P2) => 3,
+        Some(Tier::P3) => 4,
+    }
+}
+
+fn file_of(locator: &str) -> &str {
+    let base = locator.split('#').next().unwrap_or(locator);
+    match base.rsplit_once(':') {
+        Some((p, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => p,
+        _ => base,
+    }
+}
+
+fn line_of(locator: &str) -> Option<&str> {
+    let (_, n) = locator.split('#').next()?.rsplit_once(':')?;
+    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)
+}
+
+fn tilde(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
+        _ => path.to_string(),
+    }
+}
+
+fn host_label(snapshot: &Snapshot, target: &str, with_port: bool) -> String {
+    let ep = snapshot.targets.iter().find(|t| t.id == target).and_then(|t| t.endpoint.as_ref());
+    match ep {
+        None => "this machine".into(),
+        Some(e) if target.starts_with(LOCAL_ID) => {
+            if with_port { format!("this machine (port {})", e.port) } else { "this machine".into() }
+        }
+        Some(e) if with_port => format!("{}:{}", e.host, e.port),
+        Some(e) => e.host.clone(),
+    }
+}
+
+fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
+    let first_obs = f.evidence.first().and_then(|id| snapshot.observations.iter().find(|o| &o.id == id));
+    let is_key = matches!(first_obs.map(|o| &o.facts), Some(Facts::Key { .. }));
+    let unknown = f.verdict == Verdict::Unknown;
+    Some(match f.role {
+        Role::SshKex => Kind::SshKex(host_label(snapshot, &f.target, false)),
+        Role::SshHostKey if unknown && f.conditional_severity.is_some() => Kind::HostKeyFiles,
+        Role::SshHostKey => Kind::SshHostKeys(host_label(snapshot, &f.target, false)),
+        Role::SshUserAuth if is_key => Kind::AuthorizedKeys(file_of(&f.locator).to_string()),
+        Role::SshUserAuth => Kind::SshUserKeyTypes(host_label(snapshot, &f.target, false)),
+        Role::SshClientKey => Kind::OwnKeys,
+        Role::SshKnownHost | Role::SshHostCa => Kind::KnownHosts(file_of(&f.locator).to_string()),
+        Role::X509Anchor => Kind::TrustStore(file_of(&f.locator).to_string()),
+        Role::X509Cert => Kind::Certificates,
+        Role::TlsKex | Role::TlsVersion => Kind::TlsKex(host_label(snapshot, &f.target, true)),
+        Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(host_label(snapshot, &f.target, true)),
+        Role::Software => return None,
+    })
+}
+
+/// Whether a finding needs the operator's attention.
+fn actionable(f: &Finding, profile: Profile) -> bool {
+    blocks(f.verdict, profile)
+        || f.rule == "HYBRID_PATH_INDETERMINATE"
+        || (f.verdict == Verdict::Unknown && f.conditional_severity.is_some_and(|t| t <= Tier::P2))
+}
+
+fn replacement(profile: Profile) -> &'static str {
+    match profile {
+        Profile::ImmediateHybrid => "ECDSA P-384 or RSA 3072+ now, ML-DSA once your OpenSSH supports it",
+        Profile::Cnsa20Strict => "ML-DSA-87",
+        Profile::StopgapNo256Ecc => "ECDSA P-384 or RSA 3072+",
+    }
+}
+
+fn keygen(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Cnsa20Strict => "an ML-DSA-87 key, using an OpenSSH build that supports it (support not yet verified)",
+        _ => "`ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384` (or `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`)",
+    }
+}
+
+fn ssh_kex_target(profile: Profile) -> &'static str {
+    match profile {
+        Profile::ImmediateHybrid => "mlkem768x25519-sha256",
+        Profile::Cnsa20Strict => "mlkem1024-sha384",
+        Profile::StopgapNo256Ecc => "ecdh-sha2-nistp384,ecdh-sha2-nistp521",
+    }
+}
+
+fn restart_sshd(local: bool) -> &'static str {
+    if !local {
+        "restart sshd"
+    } else if cfg!(target_os = "macos") {
+        "`sudo launchctl kickstart -k system/com.openssh.sshd`"
+    } else {
+        "`sudo systemctl restart ssh` (or `sshd`, depending on the distribution)"
+    }
+}
+
+/// Weak algorithms in a group, worst first, with counts.
+fn weak_list(fs: &[&Finding], profile: Profile) -> Vec<(String, Option<Tier>, usize)> {
+    let mut m: BTreeMap<(u8, String), (Option<Tier>, usize)> = BTreeMap::new();
+    for f in fs.iter().filter(|f| actionable(f, profile) && f.algorithm.is_some()) {
+        let sev = f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity);
+        let e = m.entry((rank(sev), finding_name(f))).or_insert((sev, 0));
+        e.1 += 1;
+    }
+    m.into_iter().map(|((_, n), (s, c))| (n, s, c)).collect()
+}
+
+fn join_weak(list: &[(String, Option<Tier>, usize)], counts: bool) -> String {
+    list.iter()
+        .map(|(n, s, c)| {
+            if counts && *c > 1 { format!("{n} ×{c} ({})", severity_word(*s)) } else { format!("{n} ({})", severity_word(*s)) }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn has(fs: &[&Finding], rule: &str) -> bool {
+    fs.iter().any(|f| f.rule == rule)
+}
+
+fn issue(kind: &Kind, fs: &[&Finding], profile: Profile) -> Issue {
+    let weak = weak_list(fs, profile);
+    let local = |label: &str| label == "this machine";
+    let (title, details, fix): (String, Vec<String>, Vec<String>) = match kind {
+        Kind::SshKex(label) => {
+            let mlkem = has(fs, "KEX_X25519MLKEM768");
+            let mut details = vec![format!("Accepts: {}", join_weak(&weak, false))];
+            if has(fs, "PQ_SILENT_FALLBACK") {
+                details.push("Post-quantum mlkem768x25519-sha256 is offered, but any client can still negotiate the methods above.".into());
+            }
+            let mut fix = vec![];
+            if !mlkem && profile == Profile::ImmediateHybrid {
+                fix.push("Upgrade OpenSSH to 9.9 or later; this server does not offer mlkem768x25519-sha256.".into());
+            }
+            fix.push(format!("In /etc/ssh/sshd_config, above any `Match` block: `KexAlgorithms {}`", ssh_kex_target(profile)));
+            fix.push(format!("Check the config with `sudo sshd -t`, then {}.", restart_sshd(local(label))));
+            fix.push("Keep your current session open until a fresh login works. Clients older than OpenSSH 9.9 will no longer connect.".into());
+            (format!("SSH server on {label} allows key exchange that is not quantum-safe"), details, fix)
+        }
+        Kind::SshHostKeys(label) => (
+            format!("SSH server on {label} proves its identity with weak host keys"),
+            vec![format!("Host key types: {}", join_weak(&weak, false))],
+            vec![
+                format!("Remove the `HostKey` lines for those types from /etc/ssh/sshd_config. Keep only: {}.", replacement(profile)),
+                match profile {
+                    Profile::Cnsa20Strict => "Add an ML-DSA-87 host key with an OpenSSH build that supports it (support not yet verified).".into(),
+                    _ => "If you need one: `sudo ssh-keygen -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa384_key`, then add `HostKey /etc/ssh/ssh_host_ecdsa384_key`.".into(),
+                },
+                format!("Check with `sudo sshd -t`, then {}.", restart_sshd(local(label))),
+                "Tell users the new fingerprint (`ssh-keygen -lf <key>.pub`); their clients will ask them to confirm it.".into(),
+            ],
+        ),
+        Kind::SshUserKeyTypes(label) => (
+            format!("SSH server on {label} accepts weak user key types"),
+            vec![format!("PubkeyAcceptedAlgorithms includes: {}", join_weak(&weak, false))],
+            vec![
+                "First replace users' weak keys (see the authorized_keys items).".into(),
+                "Then set `PubkeyAcceptedAlgorithms rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` in /etc/ssh/sshd_config.".into(),
+                format!("Check with `sudo sshd -t`, then {}. Anyone still using an Ed25519 or P-256 key will be locked out.", restart_sshd(local(label))),
+            ],
+        ),
+        Kind::AuthorizedKeys(file) => {
+            let mut members: Vec<_> = fs.iter().filter(|f| actionable(f, profile) && f.algorithm.is_some()).collect();
+            members.sort_by_key(|f| line_of(&f.locator).and_then(|n| n.parse::<u64>().ok()));
+            let mut details: Vec<String> = members
+                .iter()
+                .take(12)
+                .map(|f| format!("line {}: {} ({})", line_of(&f.locator).unwrap_or("?"), finding_name(f), severity_word(f.severity)))
+                .collect();
+            if members.len() > 12 {
+                details.push(format!("…and {} more", members.len() - 12));
+            }
+            (
+                format!("{} lets in {} key(s) that are not quantum-safe", tilde(file), members.len()),
+                details,
+                vec![
+                    format!("Each key's owner creates a replacement: {}.", keygen(profile)),
+                    format!("Add the new public keys to {} and confirm each owner can log in with them.", tilde(file)),
+                    "Then delete the lines listed above. Keep a session open while you do this.".into(),
+                ],
+            )
+        }
+        Kind::OwnKeys => {
+            let mut keys: Vec<String> =
+                fs.iter().filter(|f| actionable(f, profile)).map(|f| format!("{}: {}", tilde(file_of(&f.locator)), finding_name(f))).collect();
+            keys.sort();
+            keys.dedup();
+            (
+                "Your SSH keys are not quantum-safe; every server or service that accepts them is exposed".into(),
+                keys,
+                vec![
+                    format!("Create a replacement: {}.", keygen(profile)),
+                    "Install the new public key everywhere the old one works: servers' authorized_keys, GitHub/GitLab SSH keys, deploy keys.".into(),
+                    "Remove the old public key from those places, then retire the old private key.".into(),
+                ],
+            )
+        }
+        Kind::HostKeyFiles => {
+            let mut keys: Vec<String> =
+                fs.iter().filter(|f| actionable(f, profile)).map(|f| format!("{}: {}", file_of(&f.locator), finding_name(f))).collect();
+            keys.sort();
+            keys.dedup();
+            (
+                "SSH host key files with weak algorithms exist on this machine".into(),
+                keys,
+                vec!["They matter only if sshd uses them. Run `sudo pqc` so pqc can read sshd's effective configuration.".into()],
+            )
+        }
+        Kind::KnownHosts(file) => {
+            let n = fs.iter().filter(|f| f.rule == "WEAK_TRUST_SET").count();
+            (
+                format!("{n} server(s) you connect to are pinned to weak host keys in {}", tilde(file)),
+                vec![join_weak(&weak, true)],
+                vec![
+                    "Nothing to change locally yet: those servers must first offer stronger host keys.".into(),
+                    "After they upgrade, replace the old entries (`ssh-keygen -R <host>`, reconnect, verify the new fingerprint).".into(),
+                ],
+            )
+        }
+        Kind::TrustStore(file) => {
+            let n = fs.iter().filter(|f| f.rule != "WEAK_TRUST_SET" && actionable(f, profile)).count();
+            (
+                format!("{n} root certificate(s) in {file} use weak algorithms"),
+                vec![join_weak(&weak, true)],
+                vec![
+                    "This store is maintained by your OS vendor or ca-certificates package; keep it updated.".into(),
+                    "Removing a root breaks every site that chains to it. Remove one only if you know nothing you rely on uses it.".into(),
+                ],
+            )
+        }
+        Kind::Certificates => {
+            let mut certs: Vec<String> =
+                fs.iter().filter(|f| actionable(f, profile)).map(|f| format!("{}: {}", tilde(file_of(&f.locator)), finding_name(f))).collect();
+            certs.sort();
+            certs.dedup();
+            (
+                "Certificates on disk use weak keys".into(),
+                certs,
+                vec!["If a service uses one of these, reissue it with an ECDSA P-384 or RSA 3072+ key.".into()],
+            )
+        }
+        Kind::TlsKex(label) => {
+            let hybrid = has(fs, "KEX_X25519MLKEM768") || has(fs, "KEX_SECP384R1MLKEM1024");
+            let mut details = vec![format!("Accepts: {}", join_weak(&weak, false))];
+            if has(fs, "PQ_SILENT_FALLBACK") {
+                details.push("Post-quantum X25519MLKEM768 works, but clients can still fall back to the above.".into());
+            }
+            if has(fs, "HYBRID_PATH_INDETERMINATE") {
+                details.push("The post-quantum handshake timed out; a middlebox may be dropping large ClientHello messages.".into());
+            }
+            let mut fix = vec![];
+            if !hybrid {
+                fix.push("This server does not negotiate X25519MLKEM768: upgrade its TLS library (OpenSSL 3.5+ or equivalent).".into());
+            }
+            fix.push("Restrict key exchange to X25519MLKEM768 (nginx: `ssl_ecdh_curve X25519MLKEM768;`, or your server's groups/curves setting).".into());
+            if has(fs, "TLS_LEGACY_VERSION") {
+                fix.push("Allow only TLS 1.3 (nginx: `ssl_protocols TLSv1.3;`).".into());
+            }
+            fix.push("Clients without post-quantum support will fail to connect. Reload, then run pqc again.".into());
+            (format!("TLS on {label} allows connections that are not quantum-safe"), details, fix)
+        }
+        Kind::TlsCert(label) => (
+            format!("TLS certificate chain on {label} uses weak keys"),
+            fs.iter()
+                .filter(|f| actionable(f, profile) && f.algorithm.is_some())
+                .map(|f| {
+                    let what = if f.role == Role::TlsLeaf { "server certificate" } else { "issuing certificate" };
+                    format!("{what}: {} ({})", finding_name(f), severity_word(f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity)))
+                })
+                .collect(),
+            vec![
+                "Reissue the certificate with an ECDSA P-384 or RSA 3072+ key (certbot: `--key-type ecdsa --elliptic-curve secp384r1`).".into(),
+                "If the issuing certificate is weak, choose a CA chain with stronger keys. Move to ML-DSA certificates when your CA offers them.".into(),
+            ],
+        ),
+    };
+
+    let sevs: Vec<(Option<Tier>, bool)> = fs
+        .iter()
+        .filter(|f| actionable(f, profile))
+        .map(|f| if f.verdict == Verdict::Unknown { (f.conditional_severity.or(f.severity), true) } else { (f.severity, false) })
+        .collect();
+    let (severity, conditional) = sevs.iter().min_by_key(|(s, c)| (rank(*s), *c)).copied().unwrap_or((Some(Tier::P3), true));
+    let urgent = matches!(severity, Some(Tier::P0 | Tier::P1));
+    let category = match kind {
+        Kind::KnownHosts(_) | Kind::TrustStore(_) => Category::WaitingOnOthers,
+        Kind::OwnKeys if urgent => Category::FixNow,
+        Kind::HostKeyFiles | Kind::Certificates | Kind::OwnKeys => Category::CheckManually,
+        _ if fs.iter().any(|f| blocks(f.verdict, profile) && matches!(f.severity, Some(Tier::P0 | Tier::P1))) => Category::FixNow,
+        _ if fs.iter().any(|f| blocks(f.verdict, profile)) => Category::FixSoon,
+        _ => Category::CheckManually,
+    };
+    let mut targets: Vec<String> = fs.iter().map(|f| f.target.clone()).collect();
+    targets.sort();
+    targets.dedup();
+    Issue {
+        category,
+        severity,
+        conditional,
+        title,
+        details,
+        fix,
+        targets,
+        findings: fs.iter().filter(|f| actionable(f, profile)).map(|f| f.key.clone()).collect(),
+    }
+}
+
+fn reason_text(r: Reason) -> &'static str {
+    match r {
+        Reason::Ok => "ok",
+        Reason::NotFound => "not found",
+        Reason::AccessDenied => "permission denied",
+        Reason::ScopeDenied => "outside what pqc was allowed to examine",
+        Reason::TooLarge => "file too large",
+        Reason::BudgetExhausted => "too many files",
+        Reason::ParseError => "could not be parsed",
+        Reason::UnsupportedFormat => "unsupported format",
+        Reason::EncryptedAlgorithmUnknown => "encrypted; algorithm not visible",
+        Reason::OuterPublicUnverified => "public part read without decrypting",
+        Reason::ConnectFailed => "connection failed",
+        Reason::Timeout => "timed out",
+        Reason::ProtocolError => "unexpected response",
+        Reason::HandshakeFailed => "TLS handshake failed",
+        Reason::ClientUnsupported => "not testable with this client",
+        Reason::UnrecognizedAlgorithm => "uses an algorithm pqc does not recognize",
+    }
+}
+
+pub fn report(snapshot: &Snapshot, a: &Assessment) -> Report {
+    let mut groups: BTreeMap<Kind, Vec<&Finding>> = BTreeMap::new();
+    for f in &a.findings {
+        if let Some(k) = kind(f, snapshot) {
+            groups.entry(k).or_default().push(f);
+        }
+    }
+    let mut issues: Vec<Issue> = groups
+        .iter()
+        .filter(|(_, fs)| fs.iter().any(|f| actionable(f, a.profile)))
+        .map(|(k, fs)| issue(k, fs, a.profile))
+        .collect();
+    issues.sort_by(|x, y| (x.category, rank(x.severity), x.conditional, &x.title).cmp(&(y.category, rank(y.severity), y.conditional, &y.title)));
+
+    let mut unchecked: Vec<String> = a
+        .coverage
+        .iter()
+        .filter(|c| c.gap())
+        .map(|c| format!("{}: {}", tilde(&c.locator), reason_text(c.reason)))
+        .collect();
+    unchecked.sort();
+    unchecked.dedup();
+    let unreadable = a.coverage.iter().filter(|c| !c.required && !c.complete && c.reason == Reason::AccessDenied).count();
+    let ok = a.findings.iter().filter(|f| matches!(f.verdict, Verdict::Pass | Verdict::Stopgap)).count();
+    Report { issues, unchecked, unreadable, ok }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::{Axis, Binding, Evidence, Outcome, context};
+    use crate::policy::{Policy, evaluate};
+    use crate::scope::Inventory;
+
+    #[test]
+    fn groups_into_operator_issues() {
+        let p = Policy::embedded();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"this-machine","owner":"o","modes":["local"],"local":{"roots":["/x"]}},
+                {"id":"this-machine-ssh-22","owner":"o","modes":["active"],"endpoint":{"transport":"ssh","host":"127.0.0.1","port":22,"allowed_ips":["127.0.0.1"]}}]}"#,
+        )
+        .unwrap();
+        let mut ev = Evidence::default();
+        let ak = context("file", &["/x/authorized_keys"]);
+        for (i, alg) in ["ssh-key:ssh-ed25519", "ssh-key:ecdsa-sha2-nistp256"].iter().enumerate() {
+            ev.observe("this-machine", &ak, &format!("/x/authorized_keys:{}", i + 3), Role::SshUserAuth, Facts::Key {
+                algorithm: alg.to_string(), bits: None, fingerprint: format!("f{i}"), binding: Binding::Accepted, set: Some(ak.clone()),
+            });
+        }
+        let kh = context("file", &["/x/known_hosts"]);
+        ev.observe("this-machine", &kh, "/x/known_hosts:1", Role::SshKnownHost, Facts::Key {
+            algorithm: "ssh-key:ssh-ed25519".into(), bits: None, fingerprint: "k".into(), binding: Binding::Accepted, set: Some("h1".into()),
+        });
+        let ep = context("ssh-endpoint", &["127.0.0.1:22"]);
+        for alg in ["ssh-kex:mlkem768x25519-sha256", "ssh-kex:curve25519-sha256"] {
+            ev.observe("this-machine-ssh-22", &ep, "127.0.0.1:22", Role::SshKex, Facts::Offer {
+                row: "ssh-kexinit".into(), axis: Axis::Kex, offered: vec![], selected: Some(alg.into()), outcome: Outcome::Advertised,
+            });
+        }
+        let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets.clone(), ev);
+        let r = report(&snap, &evaluate(&snap, p, Profile::ImmediateHybrid));
+        let summary: Vec<(Category, &str)> = r.issues.iter().map(|i| (i.category, i.title.as_str())).collect();
+        assert_eq!(summary.len(), 3, "{summary:#?}");
+        assert_eq!(r.issues[0].category, Category::FixNow);
+        assert!(summary.contains(&(Category::FixNow, "/x/authorized_keys lets in 2 key(s) that are not quantum-safe")));
+        assert!(summary.contains(&(Category::FixNow, "SSH server on this machine allows key exchange that is not quantum-safe")));
+        assert_eq!(r.issues[2].category, Category::WaitingOnOthers);
+        let kex = r.issues.iter().find(|i| i.title.starts_with("SSH server")).unwrap();
+        assert_eq!(kex.details[0], "Accepts: curve25519-sha256 (critical)");
+        assert!(kex.fix.iter().any(|l| l.contains("KexAlgorithms mlkem768x25519-sha256")));
+        assert_eq!(r.ok, 1);
+    }
+}

@@ -45,6 +45,10 @@ pub struct LocalSpec {
     /// Operator-captured `sshd -T` output, the effective server configuration.
     #[serde(default)]
     pub sshd_t: Option<PathBuf>,
+    /// Files sshd reads as authorized keys, whatever their names. Symlinks
+    /// are followed because sshd follows them.
+    #[serde(default)]
+    pub authorized_keys: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -168,7 +172,7 @@ impl Inventory {
                 return Err(err("MODE_SPEC_MISMATCH", format!("{}: active mode requires an endpoint and vice versa", t.id)));
             }
             if let Some(l) = &t.local {
-                let paths = l.roots.iter().chain(&l.trust_stores).chain(&l.sshd_t);
+                let paths = l.roots.iter().chain(&l.trust_stores).chain(&l.sshd_t).chain(&l.authorized_keys);
                 for p in paths {
                     if !valid_path(p) {
                         return Err(err("INVALID_PATH", format!("{}: {}", t.id, p.display())));

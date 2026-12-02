@@ -39,8 +39,33 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         let set = trust.then(|| context("trust-store", &[&root.to_string_lossy()]));
         walk(&mut c, &root, set.as_ref());
     }
+    for p in &spec.authorized_keys {
+        explicit_authorized_keys(&mut c, p);
+    }
     if let Some(p) = &spec.sshd_t {
         sshd_t(&mut c, p);
+    }
+}
+
+fn explicit_authorized_keys(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let ctx = context("file", &[&loc]);
+    let read = fs::metadata(path).and_then(|m| {
+        if m.len() > LIMITS.max_file_bytes {
+            Err(std::io::Error::new(ErrorKind::FileTooLarge, "too large"))
+        } else {
+            fs::read_to_string(path)
+        }
+    });
+    match read {
+        Ok(text) => {
+            authorized_keys(c, &ctx, &loc, &text);
+            c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
+        }
+        Err(e) if e.kind() == ErrorKind::FileTooLarge => {
+            c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, Reason::TooLarge)
+        }
+        Err(e) => c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, io_reason(&e)),
     }
 }
 
@@ -466,7 +491,7 @@ mod tests {
         )
         .unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d.clone()], trust_stores: vec![], sshd_t: None }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![] }, p, &mut ev);
         let keys: Vec<_> = ev.observations.iter().filter_map(|o| match &o.facts {
             Facts::Key { algorithm, bits, .. } => Some((algorithm.clone(), *bits)),
             _ => None,
@@ -478,6 +503,21 @@ mod tests {
         let a = evaluate(&snap, p, Profile::ImmediateHybrid);
         assert!(a.findings.iter().any(|f| f.rule == "WEAK_TRUST_SET"));
         assert!(a.findings.iter().any(|f| f.rule == "AUTH_RSA_2048"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_authorized_keys_follow_symlinks_outside_roots() {
+        let p = Policy::embedded();
+        let store = tmpdir("store");
+        let etc = tmpdir("etc");
+        fs::write(store.join("abc123-authorized_keys"), ED25519).unwrap();
+        std::os::unix::fs::symlink(store.join("abc123-authorized_keys"), etc.join("paul")).unwrap();
+        let mut ev = Evidence::default();
+        let spec = LocalSpec { roots: vec![etc.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![etc.join("paul")] };
+        collect("t", &spec, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "WEAK_TRUST_SET" && f.role == Role::SshUserAuth));
     }
 
     #[test]
@@ -494,7 +534,7 @@ mod tests {
             d.display()
         )).unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: Some(t) }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: Some(t), authorized_keys: vec![] }, p, &mut ev);
         let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);
         assert!(snap.partial(), "host key outside the roots is a required gap");
         let a = evaluate(&snap, p, Profile::ImmediateHybrid);
@@ -520,7 +560,7 @@ mod tests {
         fs::write(d.join("id_ed25519.pub"), ENCRYPTED_ED25519_PUB).unwrap();
         fs::write(d.join("key.pem"), "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n").unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: None }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: None, authorized_keys: vec![] }, p, &mut ev);
         assert!(ev.coverage.iter().any(|c| c.reason == Reason::OuterPublicUnverified && c.complete));
         assert!(ev.coverage.iter().any(|c| c.reason == Reason::EncryptedAlgorithmUnknown));
         let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);

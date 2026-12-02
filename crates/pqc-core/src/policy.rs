@@ -164,7 +164,8 @@ impl Builder<'_> {
     ) {
         let r = &self.policy.rules[rule];
         let (sev, verdict) = r.profiles[&self.profile];
-        let (severity, conditional, verdict, reason) = if unbound && verdict != Verdict::Pass {
+        // Material acceptable even when in use needs no acceptance evidence.
+        let (severity, conditional, verdict, reason) = if unbound && !matches!(verdict, Verdict::Pass | Verdict::Stopgap) {
             let reason = if matches!(&o.facts, Facts::Key { binding: Binding::Presented, .. }) {
                 "PATH_ACCEPTANCE_UNKNOWN"
             } else {

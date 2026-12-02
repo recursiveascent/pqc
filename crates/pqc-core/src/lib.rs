@@ -5,9 +5,11 @@
 //! functions of that snapshot plus the embedded policy bundle.
 
 pub mod collect;
+pub mod discover;
 pub mod evidence;
 pub mod packet;
 pub mod policy;
+pub mod report;
 pub mod scope;
 pub mod store;
 

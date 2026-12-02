@@ -1,19 +1,31 @@
-//! `pqc`: agent-first CLI. One versioned JSON response on stdout; human
-//! diagnostics on stderr only.
+//! `pqc`: post-quantum readiness check. `pqc` alone audits this machine;
+//! `pqc HOST...` adds hosts. On a terminal it prints a plain-language
+//! report; otherwise (or with `--json`) one versioned JSON response on
+//! stdout. Progress and diagnostics go to stderr.
 
 use pqc_core::evidence::Snapshot;
 use pqc_core::packet::{PacketError, packet};
-use pqc_core::policy::{Assessment, GateStatus, Policy, diff, disposition, evaluate};
+use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
+use pqc_core::report::{Category, Report, report, severity_word};
 use pqc_core::scope::{Inventory, ScopeError};
 use pqc_core::store::{DecisionInput, Store, StoreError};
-use pqc_core::{Profile, canonical, collect, hash, scope};
+use pqc_core::{Profile, canonical, collect, discover, hash, scope};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: pqc [--db PATH] [--format json] COMMAND
+const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json]
+
+  Checks this machine (SSH keys and server, authorized_keys, known_hosts,
+  trust store) and any hosts you name. Only name hosts you own or are
+  authorized to assess. Run with sudo to include every account and sshd's
+  effective configuration. Results are kept so each run shows what changed.
+
+advanced: pqc [--db PATH] COMMAND
+  check    [HOST[:PORT] ...] [--profile PROFILE] [--json]
   scan     --inventory FILE|@HASH [--target ID] [--active] [--profile PROFILE] [--request-id ID]
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
@@ -68,6 +80,8 @@ struct Ok_ {
     data: Value,
     exit: i32,
     meta: Meta,
+    /// Human report printed instead of JSON.
+    text: Option<String>,
 }
 
 struct Args {
@@ -75,7 +89,7 @@ struct Args {
     flags: BTreeMap<String, String>,
 }
 
-const BOOL_FLAGS: &[&str] = &["--active", "--public"];
+const BOOL_FLAGS: &[&str] = &["--active", "--public", "--json"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
@@ -154,6 +168,10 @@ fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (op, result) = run(&raw);
     let (exit, body) = match result {
+        Ok(Ok_ { text: Some(text), exit, .. }) => {
+            print!("{text}");
+            std::process::exit(exit);
+        }
         Ok(ok) => {
             let m = ok.meta;
             (ok.exit, json!({
@@ -191,7 +209,7 @@ fn strip_nulls(v: Value) -> Value {
 fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
     let mut i = 0;
     let mut db = None;
-    while i < raw.len() && raw[i].starts_with("--") {
+    while i < raw.len() && matches!(raw[i].as_str(), "--db" | "--format") {
         match (raw[i].as_str(), raw.get(i + 1)) {
             ("--db", Some(p)) => db = Some(PathBuf::from(p)),
             ("--format", Some(f)) if f == "json" => {}
@@ -200,10 +218,16 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         }
         i += 2;
     }
-    let Some(op) = raw.get(i).cloned() else {
-        return ("".into(), Err(invalid("USAGE", "missing command")));
+    const COMMANDS: &[&str] = &["check", "scan", "evaluate", "show", "diff", "decision", "packet"];
+    if matches!(raw.get(i).map(String::as_str), Some("help" | "-h" | "--help")) {
+        eprintln!("{USAGE}");
+        std::process::exit(0);
+    }
+    // `pqc` and `pqc HOST...` mean `pqc check ...`.
+    let (op, rest) = match raw.get(i) {
+        Some(c) if COMMANDS.contains(&c.as_str()) => (c.clone(), &raw[i + 1..]),
+        _ => ("check".to_string(), &raw[i..]),
     };
-    let rest = &raw[i + 1..];
     let result = (|| {
         let db = match db {
             Some(p) => p,
@@ -213,6 +237,7 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
             private_dir(parent)?;
         }
         match op.as_str() {
+            "check" => check(&db, rest),
             "scan" => scan(&db, rest),
             "evaluate" => evaluate_cmd(&db, rest),
             "show" => show(&db, rest),
@@ -245,6 +270,7 @@ fn scan_result(store: &Store, id: i64, profile: Profile, as_of: i64) -> Result<O
         exit: gate_exit(gate.status),
         data: json!({"snapshot": s.snapshot, "assessment": a, "gate": gate}),
         meta: Meta { snapshot_id: Some(id), captured_at: Some(s.captured_at), as_of: Some(as_of), request_id: Some(s.request_id) },
+        text: None,
     })
 }
 
@@ -293,21 +319,8 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Ok(done);
     }
 
-    // Live acquisition is serialized per state directory across processes.
     let _lock = if active {
-        let dir = db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let f = File::create(dir.join("acquire.lock"))
-            .map_err(|e| Fail { code: "STORAGE_ERROR", exit: 5, retryable: false, field: None, detail: e.to_string() })?;
-        match f.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(Fail { code: "BUSY", exit: 6, retryable: true, field: None, detail: "another live acquisition holds the lock".into() });
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(Fail { code: "STORAGE_ERROR", exit: 5, retryable: false, field: None, detail: e.to_string() });
-            }
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        let f = acquire_lock(db)?;
         if let Some(done) = replay(&store)? {
             return Ok(done);
         }
@@ -323,6 +336,190 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let captured_at = now();
     let id = store.commit_scan(&request_id, &request_hash, captured_at, &inv, &plan, &snap, &assessment)?;
     scan_result(&store, id, profile, captured_at)
+}
+
+fn state_of(db: &Path) -> &Path {
+    db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Live acquisition is serialized per state directory across processes.
+fn acquire_lock(db: &Path) -> Result<File, Fail> {
+    let storage = |e: std::io::Error| Fail { code: "STORAGE_ERROR", exit: 5, retryable: false, field: None, detail: e.to_string() };
+    let f = File::create(state_of(db).join("acquire.lock")).map_err(storage)?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(Fail { code: "BUSY", exit: 6, retryable: true, field: None, detail: "another pqc run is probing the network; try again shortly".into() });
+        }
+        Err(TryLockError::Error(e)) => return Err(storage(e)),
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    Ok(f)
+}
+
+fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--profile", "--json"])?;
+    let profile = match a.get("--profile") {
+        Some(p) => parse_profile(p, "--profile")?,
+        None => Profile::ImmediateHybrid,
+    };
+    let human = !a.has("--json") && std::io::stdout().is_terminal();
+    let policy = Policy::embedded();
+    let owner = std::env::var("USER").unwrap_or_else(|_| "operator".into());
+
+    eprintln!("pqc: looking at this machine…");
+    let mut disc = discover::this_machine(state_of(db));
+    let mut hosts = a.pos.clone();
+    hosts.dedup();
+    for h in &hosts {
+        eprintln!("pqc: looking up {h}…");
+        for t in discover::named(h, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
+            if !disc.targets.iter().any(|x| x.id == t.id) {
+                disc.targets.push(t);
+            }
+        }
+    }
+    let inv = Inventory { v: 1, targets: disc.targets };
+    inv.validate()?;
+    let active = inv.targets.iter().any(|t| t.endpoint.is_some());
+    let plan = scope::plan(&inv, None, active, &policy.hash)?;
+    let _lock = if active { Some(acquire_lock(db)?) } else { None };
+
+    let ev = collect::run(&inv, &plan, policy, &mut |s| eprintln!("pqc: {s}…"));
+    let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), ev);
+    let assessment = evaluate(&snap, policy, profile);
+    let captured_at = now();
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let request_id = format!("check-{t}-{}", std::process::id());
+    let request_hash = hash("pqc/request/v1", &("check", &inv, profile));
+    let mut store = Store::open(db)?;
+    let id = store.commit_scan(&request_id, &request_hash, captured_at, &inv, &plan, &snap, &assessment)?;
+    let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, captured_at);
+    let rep = report(&snap, &assessment);
+
+    let since = match store.previous(id, &plan.targets)? {
+        Some((pid, at)) => {
+            let before = evaluate(&store.snapshot(pid)?.snapshot, policy, profile);
+            let bl = |f: &Option<pqc_core::policy::Finding>| f.as_ref().is_some_and(|f| blocks(f.verdict, profile));
+            let changes = diff(&before, &assessment);
+            let count = |p: &dyn Fn(&pqc_core::policy::DiffEntry) -> bool| changes.iter().filter(|c| p(c)).count();
+            Some(json!({
+                "snapshot_id": pid,
+                "captured_at": at,
+                "fixed": count(&|c| bl(&c.before) && !bl(&c.after) && c.change != pqc_core::policy::Change::Unobserved),
+                "new": count(&|c| bl(&c.after) && !bl(&c.before)),
+                "unobserved": count(&|c| bl(&c.before) && c.change == pqc_core::policy::Change::Unobserved),
+            }))
+        }
+        None => None,
+    };
+    let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &hosts, id, captured_at));
+    Ok(Ok_ {
+        exit: gate_exit(gate.status),
+        data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment}),
+        meta: Meta { snapshot_id: Some(id), captured_at: Some(captured_at), as_of: Some(captured_at), request_id: Some(request_id) },
+        text,
+    })
+}
+
+fn ago(secs: i64) -> String {
+    match secs {
+        s if s < 90 => "just now".into(),
+        s if s < 5400 => format!("{} minutes ago", s / 60),
+        s if s < 172_800 => format!("{} hours ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], profile: Profile, hosts: &[String], id: i64, now: i64) -> String {
+    use std::fmt::Write;
+    let color = std::env::var_os("NO_COLOR").is_none();
+    let bold = |s: &str| if color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
+    let red = |s: &str| if color { format!("\x1b[1;31m{s}\x1b[0m") } else { s.to_string() };
+    let mut o = String::new();
+    let mut checked = vec!["this machine".to_string()];
+    checked.extend(hosts.iter().cloned());
+    let _ = writeln!(o, "\n{}  (profile {})", bold(&format!("pqc: post-quantum check of {}", checked.join(", "))), profile.as_str());
+
+    let sections = [
+        (Category::FixNow, "FIX NOW", "Fix"),
+        (Category::FixSoon, "FIX SOON", "Fix"),
+        (Category::WaitingOnOthers, "WAITING ON OTHERS", "What you can do"),
+        (Category::CheckManually, "CHECK", "What to do"),
+    ];
+    let mut n = 0;
+    for (cat, heading, fix_label) in sections {
+        let items: Vec<_> = r.issues.iter().filter(|i| i.category == cat).collect();
+        if items.is_empty() {
+            continue;
+        }
+        let _ = writeln!(o, "\n{}", bold(&format!("{heading} ({})", items.len())));
+        for i in items {
+            n += 1;
+            let mut sev = severity_word(i.severity).to_uppercase();
+            if i.conditional {
+                sev.push_str(" IF IN USE");
+            }
+            let sev = if i.severity == Some(pqc_core::Tier::P0) { red(&sev) } else { sev };
+            let _ = writeln!(o, "\n {n:>2}. {sev}  {}", i.title);
+            for d in &i.details {
+                let _ = writeln!(o, "       {d}");
+            }
+            let _ = writeln!(o, "     {fix_label}:");
+            for f in &i.fix {
+                let _ = writeln!(o, "       - {f}");
+            }
+        }
+    }
+    if n == 0 {
+        let _ = writeln!(o, "\nNo problems found under this profile.");
+    }
+    if !r.unchecked.is_empty() || r.unreadable > 0 {
+        let _ = writeln!(o, "\n{}", bold("COULD NOT CHECK"));
+        for u in r.unchecked.iter().take(15) {
+            let _ = writeln!(o, "       - {u}");
+        }
+        if r.unchecked.len() > 15 {
+            let _ = writeln!(o, "       - …and {} more", r.unchecked.len() - 15);
+        }
+        if r.unreadable > 0 {
+            let _ = writeln!(o, "       - {} private file(s) were unreadable without root (run `sudo pqc`)", r.unreadable);
+        }
+    }
+    for note in notes {
+        let _ = writeln!(o, "\nNote: {note}");
+    }
+    if let Some(s) = since {
+        let _ = writeln!(
+            o,
+            "\nSince the last check ({}): {} fixed, {} new{}.",
+            ago(now - s["captured_at"].as_i64().unwrap_or(now)),
+            s["fixed"],
+            s["new"],
+            match s["unobserved"].as_u64() {
+                Some(u) if u > 0 => format!(", {u} no longer observed (not counted as fixed)"),
+                _ => String::new(),
+            }
+        );
+    }
+    let count = |c| r.issues.iter().filter(|i| i.category == c).count();
+    let result = match gate.status {
+        GateStatus::Pass => "PASS".to_string(),
+        GateStatus::Fail => red("FAIL"),
+        GateStatus::Partial => "INCOMPLETE (some required checks could not run)".to_string(),
+    };
+    let _ = writeln!(
+        o,
+        "\n{} {result}: {} to fix now, {} to fix soon, {} waiting on others. {} item(s) already OK or acceptable for now.",
+        bold("Result:"),
+        count(Category::FixNow),
+        count(Category::FixSoon),
+        count(Category::WaitingOnOthers),
+        r.ok,
+    );
+    let _ = writeln!(o, "Saved as check #{id}. JSON for scripts and agents: `pqc --json`.");
+    o
 }
 
 fn evaluate_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -363,7 +560,7 @@ fn show(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         }
         _ => return Err(invalid("USAGE", "show (inventory | history | snapshot N | assessment N PROFILE)")),
     };
-    Ok(Ok_ { data, exit: 0, meta })
+    Ok(Ok_ { data, exit: 0, meta, text: None })
 }
 
 fn assess(store: &Store, id: i64, profile: Profile) -> Result<(Assessment, pqc_core::store::StoredSnapshot), Fail> {
@@ -381,7 +578,7 @@ fn diff_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let (to, _) = assess(&store, a.int("--to")?, profile)?;
     let data = json!({"from": from.evidence_hash, "to": to.evidence_hash, "profile": profile,
                       "policy_hash": to.policy_hash, "changes": diff(&from, &to)});
-    Ok(Ok_ { data, exit: 0, meta: Meta::default() })
+    Ok(Ok_ { data, exit: 0, meta: Meta::default(), text: None })
 }
 
 fn decision(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -390,7 +587,7 @@ fn decision(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let input: DecisionInput = serde_json::from_slice(&bytes).map_err(|e| bad_field("--input", e.to_string()))?;
     let mut store = Store::open(db)?;
     let d = store.record_decision(&input, &Policy::embedded().hash)?;
-    Ok(Ok_ { data: serde_json::to_value(&d).expect("serializable"), exit: 0, meta: Meta::default() })
+    Ok(Ok_ { data: serde_json::to_value(&d).expect("serializable"), exit: 0, meta: Meta::default(), text: None })
 }
 
 fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -419,5 +616,6 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         data: serde_json::to_value(&p).expect("serializable"),
         exit: 0,
         meta: Meta { snapshot_id: Some(id), captured_at: Some(s.captured_at), ..Meta::default() },
+        text: None,
     })
 }

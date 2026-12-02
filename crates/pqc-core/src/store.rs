@@ -267,6 +267,23 @@ impl Store {
         Ok(Some(fresh))
     }
 
+    /// Most recent earlier snapshot covering the same set of targets.
+    pub fn previous(&self, before: i64, targets: &[String]) -> R<Option<(i64, i64)>> {
+        let mut want = targets.to_vec();
+        want.sort();
+        let mut stmt = self.conn.prepare("SELECT id, captured_at, plan FROM snapshot WHERE id < ?1 ORDER BY id DESC")?;
+        let rows = stmt.query_map([before], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (id, at, plan) = row?;
+            let mut got = serde_json::from_str::<Plan>(&plan)?.targets;
+            got.sort();
+            if got == want {
+                return Ok(Some((id, at)));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn history(&self) -> R<Vec<HistoryEntry>> {
         let mut stmt =
             self.conn.prepare("SELECT id, captured_at, evidence_hash, state FROM snapshot ORDER BY captured_at, id")?;

@@ -1,18 +1,33 @@
 # pqc
 
-Deterministic, local-first post-quantum posture audit. See `SPECIFICATION.md` and `ARCHITECTURE.md`.
+Post-quantum readiness check for the machines you run. See `SPECIFICATION.md` and `ARCHITECTURE.md`.
 
 ```
 cargo build --release
-target/release/pqc scan --inventory inventory.json            # local files only
-target/release/pqc scan --inventory inventory.json --active   # plus TLS handshakes and SSH KEXINIT
+pqc                       # check this machine
+sudo pqc                  # ...including every account and sshd's effective config
+pqc example.com           # also check hosts you own (SSH on 22 and TLS on 443 are detected)
+pqc example.com:8443 10.0.0.5:2222
 ```
 
-Output is one JSON response on stdout (`{v, op, exit, data, error, meta}`); diagnostics go to stderr.
-Exit codes: 0 pass, 2 invalid request, 3 policy failure, 4 required coverage incomplete,
-5 runtime/storage error, 6 lock busy (retryable).
+`pqc` finds what to look at by itself: your SSH keys, `authorized_keys` (wherever sshd's
+`AuthorizedKeysFile` points, symlinks included), `known_hosts`, SSH host keys, sshd's effective
+configuration (via `sshd -T` when run as root), the system trust store, and any SSH or TLS
+service listening on this machine. Hosts you name are probed with protocol handshakes only.
 
-## Inventory
+On a terminal it prints what to fix first, with exact steps, and what changed since the last
+check. Piped (or with `--json`) it prints one JSON response for scripts and agents. Results
+are stored under `~/Library/Application Support/pqc` (macOS) or `~/.local/state/pqc`.
+
+Exit codes: 0 pass, 2 invalid request, 3 something needs fixing, 4 some required checks could
+not run, 5 runtime/storage error, 6 another run holds the network lock (retry).
+
+Profiles (`--profile`): `IMMEDIATE_HYBRID` (default), `CNSA_2_0_STRICT`, `STOPGAP_NO_256_ECC`.
+
+## Advanced: explicit inventories
+
+For fixed scopes (CI, fleets), `pqc scan --inventory FILE` takes a declared inventory instead
+of discovering one.
 
 Nothing outside the inventory is read or contacted. Paths must be absolute; hosts must be
 exact DNS names or IPs; connections go only to resolved addresses that appear in `allowed_ips`.

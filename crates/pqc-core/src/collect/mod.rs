@@ -48,7 +48,7 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
     let mut pacer = Pacer::new();
     for t in inv.targets.iter().filter(|t| plan.targets.contains(&t.id)) {
         if let Some(spec) = &t.local {
-            progress(&format!("local: {}", t.id));
+            progress("Reading SSH keys, SSH configuration and certificates on this machine");
             local::collect(&t.id, spec, policy, &mut ev);
         }
         let Some(ep) = t.endpoint.as_ref().filter(|_| plan.active) else { continue };
@@ -74,7 +74,11 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
         }
         for ip in permitted {
             let addr = SocketAddr::new(ip, ep.port);
-            progress(&format!("active: {} {addr}", t.id));
+            let what = match ep.transport {
+                Transport::Ssh => "SSH",
+                Transport::Tls => "TLS (about 30 handshakes, one per second)",
+            };
+            progress(&format!("Probing {what} on {}", if ep.host == ip.to_string() { addr.to_string() } else { format!("{} ({addr})", ep.host) }));
             match ep.transport {
                 Transport::Ssh => ssh::probe(&t.id, addr, policy, &mut pacer, &mut ev),
                 Transport::Tls => tls::probe(&t.id, addr, sni, policy, &mut pacer, &mut ev),
