@@ -1,0 +1,112 @@
+{
+  "ssh-kex-enforcement.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["ssh-kex:mlkem768x25519-sha256"],
+      "CNSA_2_0_STRICT": ["ssh-kex:mlkem1024-sha384"],
+      "STOPGAP_NO_256_ECC": ["ssh-kex:ecdh-sha2-nistp384", "ssh-kex:ecdh-sha2-nistp521"]
+    },
+    "instructions": [
+      "Confirm the installed SSH server and every required client support the preferred key-exchange method.",
+      "Set the server's effective KexAlgorithms list to the preferred methods only, removing every excluded method.",
+      "Validate the configuration with the server's test mode before reloading, and keep an existing session open while reloading.",
+      "Re-run the scoped assessment and confirm the excluded methods are no longer advertised."
+    ],
+    "rollback_warning": "Keep an open administrative session and the previous configuration until a fresh connection succeeds. Clients without the preferred method will fail to connect; restoring an excluded method reopens the finding."
+  },
+  "ssh-host-auth-rotation.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["ssh-key:ssh-mldsa44-ed25519"],
+      "CNSA_2_0_STRICT": ["ssh-key:ssh-mldsa-87"],
+      "STOPGAP_NO_256_ECC": ["ssh-key:ecdsa-sha2-nistp384", "ssh-key:ssh-rsa"]
+    },
+    "instructions": [
+      "Confirm the installed server and every required client support the replacement host-key algorithm.",
+      "Stage the replacement host key and distribute its authenticated trust binding to the intended clients.",
+      "Verify host authentication over an independent management path before disabling the old host-key algorithm.",
+      "Remove the excluded host-key algorithm from the server's HostKey and HostKeyAlgorithms configuration.",
+      "Re-run the scoped assessment and check both the advertised and configured host-key algorithms."
+    ],
+    "rollback_warning": "Preserve console access and the previous host configuration until clients verify the new binding. Restoring the weak key reopens the finding."
+  },
+  "ssh-user-key-rotation.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["ssh-key:ssh-mldsa44-ed25519"],
+      "CNSA_2_0_STRICT": ["ssh-key:ssh-mldsa-87"],
+      "STOPGAP_NO_256_ECC": ["ssh-key:ecdsa-sha2-nistp384", "ssh-key:ssh-rsa"]
+    },
+    "instructions": [
+      "Generate a replacement user key with the preferred algorithm on the account owner's client.",
+      "Add the replacement public key to the account's authorized keys and verify login with it over a separate session.",
+      "Remove each authorized-keys entry whose public fingerprint is listed in the evidence, and remove excluded algorithms from PubkeyAcceptedAlgorithms where that setting applies.",
+      "Re-run the scoped assessment and confirm no excluded algorithm remains in the account's trust set."
+    ],
+    "rollback_warning": "Verify the replacement credential and an independent recovery path before removing the old entry. Removing the only working key locks the account out."
+  },
+  "ssh-known-hosts-trust.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["ssh-key:ssh-mldsa44-ed25519"],
+      "CNSA_2_0_STRICT": ["ssh-key:ssh-mldsa-87"],
+      "STOPGAP_NO_256_ECC": ["ssh-key:ecdsa-sha2-nistp384", "ssh-key:ssh-rsa"]
+    },
+    "instructions": [
+      "Obtain the remote host's replacement host key through an authenticated channel from the host's operator.",
+      "Add the replacement key to the known-hosts file and verify a connection authenticates with it.",
+      "Remove the known-hosts entries whose public fingerprints are listed in the evidence, and remove excluded algorithms from the client's HostKeyAlgorithms.",
+      "Re-run the scoped assessment."
+    ],
+    "rollback_warning": "Removing a host's only known key causes the next connection to prompt for trust on first use. Do not accept an unverified key."
+  },
+  "tls-kex-enforcement.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["tls-group:4588", "tls-group:4589"],
+      "CNSA_2_0_STRICT": ["tls-group:514"],
+      "STOPGAP_NO_256_ECC": ["tls-group:4589", "tls-group:24", "tls-group:25"]
+    },
+    "instructions": [
+      "Confirm the TLS terminator's library supports the preferred groups.",
+      "Restrict the terminator's protocol versions to TLS 1.3 and its supported groups to the preferred groups only, removing every excluded group.",
+      "Apply the change on every listener and backend that serves this endpoint, then reload.",
+      "Re-run the scoped active assessment and confirm the preferred handshake succeeds and every excluded singleton offer is rejected."
+    ],
+    "rollback_warning": "Clients without the preferred groups or TLS 1.3 will fail to connect. Keep the previous configuration available until client compatibility is verified."
+  },
+  "tls-cert-rotation.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["x509-spki:2.16.840.1.101.3.4.3.17", "x509-spki:2.16.840.1.101.3.4.3.18", "x509-spki:2.16.840.1.101.3.4.3.19"],
+      "CNSA_2_0_STRICT": ["x509-spki:2.16.840.1.101.3.4.3.19"],
+      "STOPGAP_NO_256_ECC": ["x509-ec:1.3.132.0.34", "x509-spki:1.2.840.113549.1.1.1"]
+    },
+    "instructions": [
+      "Obtain a replacement certificate chain whose keys use the preferred algorithms, from an issuer whose own keys also meet the profile.",
+      "Install the replacement chain on every listener that serves this endpoint and remove the certificates whose public fingerprints are listed in the evidence.",
+      "Re-run the scoped active assessment with each singleton signature-scheme offer."
+    ],
+    "rollback_warning": "Clients that do not support the replacement algorithms will fail certificate validation. Keep the previous chain available until client compatibility is verified."
+  },
+  "x509-trust-store.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["x509-spki:2.16.840.1.101.3.4.3.17", "x509-spki:2.16.840.1.101.3.4.3.18", "x509-spki:2.16.840.1.101.3.4.3.19"],
+      "CNSA_2_0_STRICT": ["x509-spki:2.16.840.1.101.3.4.3.19"],
+      "STOPGAP_NO_256_ECC": ["x509-ec:1.3.132.0.34", "x509-spki:1.2.840.113549.1.1.1"]
+    },
+    "instructions": [
+      "Identify the relying services that depend on the certificates whose public fingerprints are listed in the evidence.",
+      "Remove or explicitly distrust those certificates in the trust store, or document a scoped, expiring risk acceptance with isolation measures.",
+      "Re-run the scoped assessment."
+    ],
+    "rollback_warning": "Removing a trust anchor breaks validation for every service that chains to it. Inventory dependent services before removal."
+  },
+  "evidence-gathering.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": [],
+      "CNSA_2_0_STRICT": [],
+      "STOPGAP_NO_256_ECC": []
+    },
+    "instructions": [
+      "Determine where the material identified by the listed evidence is accepted or used: authorized-keys files, known-hosts files, server configuration, or trust stores.",
+      "Add each such location to the authorized inventory for this target.",
+      "Re-run the scoped assessment so acceptance can be evaluated."
+    ],
+    "rollback_warning": "This packet requests evidence only. Make no configuration change based on it."
+  }
+}

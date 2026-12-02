@@ -1,0 +1,12 @@
+[package]
+name = "pqc-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pqc-core = { version = "0.1.0", path = "../pqc-core" }
+serde_json = "1.0.154"
+
+[[bin]]
+name = "pqc"
+path = "src/main.rs"
