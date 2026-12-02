@@ -216,6 +216,27 @@ impl Builder<'_> {
     }
 }
 
+/// A client negotiates its first method the server also supports, so a
+/// classical method listed before every post-quantum one is what clients
+/// get even against servers that offer post-quantum key exchange. Classical
+/// methods after one are a fallback for servers without it.
+fn client_kex(b: &mut Builder, o: &Observation, order: &[String]) {
+    let mut pq_seen = false;
+    for alg in order {
+        let Some(class) = b.policy.class(alg) else {
+            b.unrecognized(o, false);
+            continue;
+        };
+        if class == "IGNORE" {
+            continue;
+        }
+        let pq = b.policy.rules[class].pq;
+        let rule = if pq_seen && !pq { "SSH_CLIENT_CLASSICAL_FALLBACK" } else { class };
+        b.add(o, &o.context, rule, Some(alg), alg, false, std::slice::from_ref(&o.id));
+        pq_seen |= pq;
+    }
+}
+
 /// Evaluate a snapshot under one profile.
 pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Assessment {
     let mut b = Builder { policy, profile, findings: BTreeMap::new(), coverage: snapshot.coverage.clone() };
@@ -258,6 +279,7 @@ pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Asses
                     b.add(o, "unbound", rule, Some(algorithm), fingerprint, true, &ev);
                 }
             }
+            Facts::Offer { offered, .. } if o.role == Role::SshClientKex => client_kex(&mut b, o, offered),
             Facts::Offer { axis, selected, offered, outcome, .. } => {
                 if !outcome.is_accepted() {
                     let hybrid_timeout = *axis == Axis::Kex
@@ -476,11 +498,17 @@ pub struct DiffEntry {
 /// finding is `resolved` only when the later snapshot has complete coverage
 /// of its context; otherwise it is `unobserved`.
 pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
-    let covered: BTreeSet<&str> = to
+    // A finding is resolved only where the later scan read the same source
+    // completely; any gap there (an unparseable line, a failed probe row)
+    // leaves the question unanswered.
+    let gaps: BTreeSet<(&str, &str)> =
+        to.coverage.iter().filter(|c| c.gap()).map(|c| (c.target.as_str(), c.context.as_str())).collect();
+    let covered: BTreeSet<(&str, &str)> = to
         .coverage
         .iter()
         .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead))
-        .map(|c| c.context.as_str())
+        .map(|c| (c.target.as_str(), c.context.as_str()))
+        .filter(|k| !gaps.contains(k))
         .collect();
     let before: BTreeMap<&str, &Finding> = from.findings.iter().map(|f| (f.key.as_str(), f)).collect();
     let after: BTreeMap<&str, &Finding> = to.findings.iter().map(|f| (f.key.as_str(), f)).collect();
@@ -491,7 +519,7 @@ pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
             let (b, a) = (before.get(k).copied(), after.get(k).copied());
             let change = match (b, a) {
                 (None, Some(_)) => Change::Introduced,
-                (Some(b), None) if covered.contains(b.context.as_str()) => Change::Resolved,
+                (Some(b), None) if covered.contains(&(b.target.as_str(), b.context.as_str())) => Change::Resolved,
                 (Some(_), None) => Change::Unobserved,
                 (Some(b), Some(a)) if badness(a) < badness(b) => Change::Worsened,
                 (Some(b), Some(a)) if badness(a) > badness(b) => Change::Improved,

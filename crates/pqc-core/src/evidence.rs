@@ -15,6 +15,10 @@ pub enum Role {
     SshHostCa,
     SshHostKey,
     SshClientKey,
+    /// Key exchange methods this machine's SSH client offers, in order.
+    SshClientKex,
+    /// CA keys sshd trusts to sign user certificates.
+    SshUserCa,
     SshKex,
     TlsKex,
     TlsVersion,
@@ -22,6 +26,12 @@ pub enum Role {
     TlsChain,
     X509Anchor,
     X509Cert,
+    /// age identities that decrypt files at rest.
+    FileEncryptionKey,
+    /// Self-managed VPN tunnel key exchange (WireGuard configuration).
+    VpnKex,
+    /// Vendor-managed VPN tunnel key exchange (Tailscale).
+    ManagedVpnKex,
     Software,
 }
 
@@ -30,7 +40,7 @@ impl Role {
     /// pinned in known_hosts, trust-store anchors). Fixing them starts with
     /// someone else, so they do not block the gate unless strict.
     pub fn depends_on_others(self) -> bool {
-        matches!(self, Role::SshKnownHost | Role::SshHostCa | Role::X509Anchor)
+        matches!(self, Role::SshKnownHost | Role::SshHostCa | Role::X509Anchor | Role::ManagedVpnKex)
     }
 }
 
@@ -133,6 +143,7 @@ impl Observation {
     pub fn is_network(&self) -> bool {
         matches!(self.role, Role::TlsKex | Role::TlsVersion | Role::TlsLeaf | Role::TlsChain)
             || matches!(&self.facts, Facts::Offer { row, .. } if row == "ssh-kexinit")
+            || matches!(&self.facts, Facts::Key { binding: Binding::ProvedPossession | Binding::Presented, .. })
     }
 }
 
@@ -167,6 +178,10 @@ pub enum Reason {
     HandshakeFailed,
     ClientUnsupported,
     UnrecognizedAlgorithm,
+    /// Keys come from a command (e.g. AuthorizedKeysCommand) pqc does not run.
+    DynamicSource,
+    /// Nothing was declared for this target to examine.
+    NothingToExamine,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

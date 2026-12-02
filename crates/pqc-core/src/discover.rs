@@ -1,10 +1,11 @@
-//! Builds an inventory without operator configuration: this machine's SSH
-//! and certificate material, its local SSH/TLS listeners, and hosts the
-//! operator names explicitly. Naming a host is the authorization to probe
-//! it; nothing else on the network is contacted.
+//! Builds an inventory without operator configuration: this machine's SSH,
+//! certificate, age and VPN material, every TCP listener it exposes that
+//! speaks SSH or TLS, and hosts the operator names explicitly. Naming a host
+//! is the authorization to probe it; nothing else on the network is
+//! contacted.
 
 use crate::scope::{Endpoint, LocalSpec, Mode, Target, Transport, valid_dns_name};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,36 +40,85 @@ fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
-pub fn is_root() -> bool {
-    env("USER").as_deref() == Some("root")
+fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Accounts whose SSH material is inspected: every home directory when
-/// running as root, otherwise only the current user's.
-fn homes(root: bool) -> Vec<(String, PathBuf)> {
-    if !root {
-        return match (env("USER"), env("HOME")) {
-            (Some(u), Some(h)) => vec![(u, PathBuf::from(h))],
-            _ => vec![],
-        };
-    }
+fn uid() -> Option<u32> {
+    run("id", &["-u"])?.trim().parse().ok()
+}
+
+pub fn is_root() -> bool {
+    uid() == Some(0)
+}
+
+/// An account whose SSH material is inspected.
+struct Account {
+    name: String,
+    uid: u32,
+    home: PathBuf,
+}
+
+/// Every account in the OS account database with an existing home
+/// directory when running as root, otherwise only the current user.
+fn accounts(root: bool) -> Vec<Account> {
     let mut out = vec![];
-    for base in ["/Users", "/home"] {
-        let Ok(rd) = std::fs::read_dir(base) else { continue };
-        let mut dirs: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        for d in dirs {
-            let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            if !name.starts_with('.') && name != "Shared" {
-                out.push((name, d));
+    if root {
+        if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+            for f in text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(':').collect::<Vec<_>>()) {
+                if let (Some(name), Some(uid), Some(home)) = (f.first(), f.get(2).and_then(|u| u.parse().ok()), f.get(5)) {
+                    out.push(Account { name: name.to_string(), uid, home: PathBuf::from(home) });
+                }
             }
         }
+        // macOS keeps accounts in Directory Services, not /etc/passwd.
+        if let (Some(homes), Some(uids)) =
+            (run("dscl", &[".", "-list", "/Users", "NFSHomeDirectory"]), run("dscl", &[".", "-list", "/Users", "UniqueID"]))
+        {
+            let uids: std::collections::BTreeMap<&str, u32> =
+                uids.lines().filter_map(|l| l.split_once(char::is_whitespace)).filter_map(|(n, u)| Some((n, u.trim().parse().ok()?))).collect();
+            for (name, home) in homes.lines().filter_map(|l| l.split_once(char::is_whitespace)) {
+                if let Some(uid) = uids.get(name) {
+                    out.push(Account { name: name.to_string(), uid: *uid, home: PathBuf::from(home.trim()) });
+                }
+            }
+        }
+    } else if let (Some(name), Some(uid), Some(home)) = (env("USER"), uid(), env("HOME")) {
+        out.push(Account { name, uid, home: PathBuf::from(home) });
     }
-    for h in ["/root", "/var/root"] {
-        if Path::new(h).is_dir() {
-            out.push(("root".into(), PathBuf::from(h)));
+    out.retain(|a| a.home.is_dir() && a.home != Path::new("/") && !a.home.starts_with("/var/empty") && !a.home.starts_with("/nonexistent"));
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name);
+    out
+}
+
+/// Capture the SSH client's effective configuration. The host name is
+/// never resolved or contacted.
+fn effective_ssh(state: &Path) -> Option<PathBuf> {
+    let text = run("ssh", &["-G", "pqc-client-check.invalid"])?;
+    if !text.lines().any(|l| l.starts_with("kexalgorithms ")) {
+        return None;
+    }
+    let path = state.join("ssh-G.txt");
+    std::fs::write(&path, &text).ok()?;
+    Some(path)
+}
+
+fn tailscale_running() -> bool {
+    ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+        .iter()
+        .any(|bin| run(bin, &["status", "--peers=false"]).is_some())
+}
+
+fn wireguard_configs() -> Vec<PathBuf> {
+    let mut out = vec![];
+    for dir in ["/etc/wireguard", "/usr/local/etc/wireguard", "/opt/homebrew/etc/wireguard"] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            out.extend(rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "conf")));
         }
     }
+    out.sort();
     out
 }
 
@@ -128,16 +178,21 @@ fn config_authorized_keys(path: &Path, depth: u32, found: &mut Option<String>) -
     false
 }
 
-/// Expand `AuthorizedKeysFile` patterns (`%h`, `%u`, `%%`; relative paths
-/// are under the home directory).
-fn expand_authorized_keys(patterns: &str, user: &str, home: &Path) -> Vec<PathBuf> {
+/// Expand `AuthorizedKeysFile` patterns (`%h`, `%u`, `%U`, `%%`; relative
+/// paths are under the home directory).
+fn expand_authorized_keys(patterns: &str, a: &Account) -> Vec<PathBuf> {
+    let (user, home) = (a.name.as_str(), a.home.as_path());
     patterns
         .split_whitespace()
         .filter(|p| *p != "none")
         .filter_map(|p| {
-            let p = p.replace("%%", "\0").replace("%h", &home.to_string_lossy()).replace("%u", user);
+            let p = p
+                .replace("%%", "\0")
+                .replace("%h", &home.to_string_lossy())
+                .replace("%u", user)
+                .replace("%U", &a.uid.to_string());
             if p.contains('%') {
-                return None; // token we cannot resolve offline, e.g. %U
+                return None; // token we cannot resolve offline
             }
             let p = PathBuf::from(p.replace('\0', "%"));
             Some(if p.is_absolute() { p } else { home.join(p) })
@@ -159,6 +214,110 @@ pub fn detect(addr: SocketAddr) -> Option<Transport> {
     }
 }
 
+/// A TLS ClientHello offering TLS 1.3 and 1.2 with no key share, used only
+/// to see whether a listener answers in TLS.
+fn client_hello() -> Vec<u8> {
+    fn ext(out: &mut Vec<u8>, ty: u16, body: &[u8]) {
+        out.extend(ty.to_be_bytes());
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+    }
+    fn list16(items: &[u16]) -> Vec<u8> {
+        let mut v = ((items.len() * 2) as u16).to_be_bytes().to_vec();
+        items.iter().for_each(|i| v.extend(i.to_be_bytes()));
+        v
+    }
+    let mut exts = vec![];
+    ext(&mut exts, 0x002b, &[4, 3, 4, 3, 3]); // supported_versions: 1.3, 1.2
+    ext(&mut exts, 0x000a, &list16(&[0x11ec, 0x001d, 0x0017, 0x0018])); // supported_groups
+    ext(&mut exts, 0x000d, &list16(&[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0807])); // signature_algorithms
+    ext(&mut exts, 0x000b, &[1, 0]); // ec_point_formats
+    ext(&mut exts, 0x0033, &[0, 0]); // key_share, empty
+    let mut hello = vec![3, 3];
+    hello.extend([0x5a; 32]); // random
+    hello.push(0); // session id
+    hello.extend(list16(&[0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0x009c, 0x002f, 0x0035]));
+    hello.extend([1, 0]); // compression
+    hello.extend((exts.len() as u16).to_be_bytes());
+    hello.extend(exts);
+    let mut hs = vec![1];
+    hs.extend(&(hello.len() as u32).to_be_bytes()[1..]);
+    hs.extend(hello);
+    let mut rec = vec![0x16, 3, 1];
+    rec.extend((hs.len() as u16).to_be_bytes());
+    rec.extend(hs);
+    rec
+}
+
+/// Whether a listener speaks SSH (it sends its identification first) or TLS
+/// (it answers a ClientHello with a handshake or alert record).
+fn classify(addr: SocketAddr) -> Option<Transport> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    s.set_write_timeout(Some(Duration::from_millis(1500))).ok()?;
+    let _ = s.write_all(&client_hello());
+    let mut buf = [0u8; 4];
+    let mut n = 0;
+    while n < 4 {
+        match s.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    match buf[..n] {
+        [b'S', b'S', b'H', b'-'] => Some(Transport::Ssh),
+        [0x15 | 0x16, 3, ..] => Some(Transport::Tls),
+        _ => None,
+    }
+}
+
+/// `0.0.0.0:22`, `[::]:443`, `*:80`, `100.64.0.1%tailscale0:443` (ss) or
+/// `*.22`, `127.0.0.1.631`, `::1.631` (netstat). Wildcards are reached on
+/// loopback; loopback-only and link-local listeners are not network
+/// exposed and are skipped.
+fn listener_addr(local: &str, v6: bool, netstat: bool) -> Option<SocketAddr> {
+    let (host, port) = if netstat { local.rsplit_once('.')? } else { local.rsplit_once(':')? };
+    let port: u16 = port.parse().ok()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.split('%').next()?;
+    let ip: IpAddr = match host {
+        "*" | "0.0.0.0" if !v6 || host == "0.0.0.0" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "*" | "::" => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        h => {
+            let ip: IpAddr = h.parse().ok()?;
+            let link_local = matches!(ip, IpAddr::V6(v) if (v.segments()[0] & 0xffc0) == 0xfe80);
+            if ip.is_loopback() || link_local {
+                return None;
+            }
+            ip
+        }
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+/// Every TCP listener on this machine, from `ss` (Linux) or `netstat`.
+fn listeners() -> Vec<SocketAddr> {
+    let mut out = vec![];
+    if let Some(text) = run("ss", &["-Htln"]) {
+        for l in text.lines() {
+            if let Some(local) = l.split_whitespace().nth(3) {
+                out.extend(listener_addr(local, local.starts_with('['), false));
+            }
+        }
+    } else if let Some(text) = run("netstat", &["-an", "-p", "tcp"]) {
+        for l in text.lines().filter(|l| l.contains("LISTEN")) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if let (Some(proto), Some(local)) = (f.first(), f.get(3)) {
+                out.extend(listener_addr(local, *proto == "tcp6", true));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(64);
+    out
+}
+
 fn endpoint_target(id: String, owner: &str, transport: Transport, host: &str, port: u16, ips: Vec<IpAddr>) -> Target {
     let sni = (transport == Transport::Tls && host.parse::<IpAddr>().is_err()).then(|| host.to_string());
     Target {
@@ -175,8 +334,15 @@ pub fn this_machine(state: &Path) -> Discovery {
     let mut d = Discovery::default();
     let root = is_root();
     let user = env("USER").unwrap_or_else(|| "operator".into());
-    let homes = homes(root);
-    let mut roots: Vec<PathBuf> = homes.iter().map(|(_, h)| h.join(".ssh")).filter(|p| p.is_dir()).collect();
+    let accounts = accounts(root);
+    let mut roots: Vec<PathBuf> = vec![];
+    for a in &accounts {
+        for sub in [".ssh", ".config/sops/age", ".config/age", "Library/Application Support/sops/age"] {
+            roots.push(a.home.join(sub));
+        }
+    }
+    roots.extend(env("SOPS_AGE_KEY_FILE").map(PathBuf::from));
+    roots.retain(|p| p.exists());
     if Path::new("/etc/ssh").is_dir() {
         roots.push("/etc/ssh".into());
     }
@@ -192,16 +358,21 @@ pub fn this_machine(state: &Path) -> Discovery {
         }
     }
     .unwrap_or_else(|| ".ssh/authorized_keys .ssh/authorized_keys2".into());
-    let mut authorized_keys: Vec<PathBuf> = homes
+    let mut authorized_keys: Vec<PathBuf> = accounts
         .iter()
-        .flat_map(|(u, h)| expand_authorized_keys(&ak_patterns, u, h))
+        .flat_map(|a| expand_authorized_keys(&ak_patterns, a))
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
         .collect();
     authorized_keys.sort();
     authorized_keys.dedup();
 
+    let ssh_g = effective_ssh(state);
+    let tailscale = tailscale_running();
+    let wireguard = wireguard_configs();
     if !root {
         d.notes.push("Not running as root: only your own account was examined. Run `sudo pqc` to include every account's authorized_keys and sshd's effective configuration.".into());
+    } else if ssh_g.is_some() {
+        d.notes.push("Running as root: the SSH client settings checked are root's, not your own account's.".into());
     } else if effective.is_none() && sshd_installed {
         d.notes.push("Could not read sshd's effective configuration (`sshd -T` failed).".into());
     }
@@ -216,6 +387,9 @@ pub fn this_machine(state: &Path) -> Discovery {
             trust_stores,
             sshd_t: effective.as_ref().map(|(p, _)| p.clone()),
             authorized_keys,
+            ssh_g,
+            wireguard,
+            tailscale,
         }),
         endpoint: None,
     });
@@ -228,20 +402,26 @@ pub fn this_machine(state: &Path) -> Discovery {
         ssh_ports.push(22);
     }
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut candidates = listeners();
+    if candidates.is_empty() {
+        // No listener table available: fall back to sshd's ports and 443.
+        candidates = ssh_ports.iter().chain([&443]).map(|p| SocketAddr::new(loopback, *p)).collect();
+    }
     let mut listening = false;
-    for port in ssh_ports {
-        if detect(SocketAddr::new(loopback, port)) == Some(Transport::Ssh) {
-            listening = true;
-            let id = format!("{LOCAL_ID}-ssh-{port}");
-            d.targets.push(endpoint_target(id, &user, Transport::Ssh, "127.0.0.1", port, vec![loopback]));
-        }
+    for addr in candidates {
+        let Some(transport) = classify(addr) else { continue };
+        let kind = if transport == Transport::Ssh { "ssh" } else { "tls" };
+        listening |= transport == Transport::Ssh;
+        let ip = addr.ip();
+        let id = if ip.is_loopback() {
+            format!("{LOCAL_ID}-{kind}-{}", addr.port())
+        } else {
+            format!("{LOCAL_ID}-{kind}-{}", target_id(&ip.to_string(), addr.port()))
+        };
+        d.targets.push(endpoint_target(id, &user, transport, &ip.to_string(), addr.port(), vec![ip]));
     }
     if !listening {
         d.notes.push("No SSH server is listening on this machine.".into());
-    }
-    if detect(SocketAddr::new(loopback, 443)) == Some(Transport::Tls) {
-        let id = format!("{LOCAL_ID}-tls-443");
-        d.targets.push(endpoint_target(id, &user, Transport::Tls, "127.0.0.1", 443, vec![loopback]));
     }
     d
 }
@@ -352,16 +532,25 @@ mod tests {
 
     #[test]
     fn authorized_keys_patterns() {
-        let home = Path::new("/home/ann");
+        let a = Account { name: "ann".into(), uid: 1001, home: PathBuf::from("/home/ann") };
         assert_eq!(
-            expand_authorized_keys(".ssh/authorized_keys /etc/ssh/keys/%u %h/extra none %U/x", "ann", home),
+            expand_authorized_keys(".ssh/authorized_keys /etc/ssh/keys/%u %h/extra none /k/%U %C/x", &a),
             vec![
                 PathBuf::from("/home/ann/.ssh/authorized_keys"),
                 PathBuf::from("/etc/ssh/keys/ann"),
                 PathBuf::from("/home/ann/extra"),
+                PathBuf::from("/k/1001"),
             ]
         );
         assert!(glob_match("*.conf", "100-nix.conf"));
+        let lo4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 22);
+        assert_eq!(listener_addr("0.0.0.0:22", false, false), Some(lo4));
+        assert_eq!(listener_addr("*.22", false, true), Some(lo4));
+        assert_eq!(listener_addr("[::]:22", true, false), Some(SocketAddr::new("::1".parse().unwrap(), 22)));
+        assert_eq!(listener_addr("100.84.170.23%tailscale0:443", false, false), Some("100.84.170.23:443".parse().unwrap()));
+        assert_eq!(listener_addr("192.168.4.148.8082", false, true), Some("192.168.4.148:8082".parse().unwrap()));
+        assert_eq!(listener_addr("127.0.0.1:3306", false, false), None);
+        assert_eq!(listener_addr("fe80::1%lo0.631", true, true), None);
         assert!(!glob_match("*.conf", "README"));
     }
 }

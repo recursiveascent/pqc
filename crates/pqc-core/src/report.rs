@@ -4,7 +4,7 @@
 //! algorithm names; no remote-supplied strings are stored anywhere.
 
 use crate::discover::LOCAL_ID;
-use crate::evidence::{Facts, Reason, Role, Snapshot};
+use crate::evidence::{Binding, Facts, Reason, Role, Snapshot};
 use crate::policy::{Assessment, Finding, blocks};
 use crate::{H, Profile, Tier, Verdict};
 use serde::Serialize;
@@ -56,6 +56,11 @@ enum Kind {
     Certificates,
     TlsKex(String),
     TlsCert(String),
+    SshClient,
+    UserCa(String),
+    AgeKeys(String),
+    WireGuard(String),
+    Tailscale,
 }
 
 /// Catalog id → name an operator types into a config file.
@@ -151,7 +156,13 @@ fn host_label(snapshot: &Snapshot, target: &str, with_port: bool) -> String {
     match ep {
         None => "this machine".into(),
         Some(e) if target.starts_with(LOCAL_ID) => {
-            if with_port { format!("this machine (port {})", e.port) } else { "this machine".into() }
+            let loopback = e.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            match (with_port, loopback) {
+                (true, true) => format!("this machine (port {})", e.port),
+                (true, false) => format!("this machine ({}:{})", e.host, e.port),
+                (false, true) => "this machine".into(),
+                (false, false) => format!("this machine ({})", e.host),
+            }
         }
         Some(e) if with_port => format!("{}:{}", e.host, e.port),
         Some(e) => e.host.clone(),
@@ -174,6 +185,11 @@ fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
         Role::X509Cert => Kind::Certificates,
         Role::TlsKex | Role::TlsVersion => Kind::TlsKex(host_label(snapshot, &f.target, true)),
         Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(host_label(snapshot, &f.target, true)),
+        Role::SshClientKex => Kind::SshClient,
+        Role::SshUserCa => Kind::UserCa(file_of(&f.locator).to_string()),
+        Role::FileEncryptionKey => Kind::AgeKeys(file_of(&f.locator).to_string()),
+        Role::VpnKex => Kind::WireGuard(file_of(&f.locator).to_string()),
+        Role::ManagedVpnKex => Kind::Tailscale,
         Role::Software => return None,
     })
 }
@@ -198,6 +214,49 @@ fn keygen(profile: Profile) -> &'static str {
         Profile::Cnsa20Strict => "an ML-DSA-87 key, using an OpenSSH build that supports it (support not yet verified)",
         _ => "`ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384` (or `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`)",
     }
+}
+
+fn tls_group_target(profile: Profile) -> &'static str {
+    match profile {
+        Profile::ImmediateHybrid => "X25519MLKEM768",
+        Profile::Cnsa20Strict => "MLKEM1024",
+        Profile::StopgapNo256Ecc => "SecP384r1MLKEM1024",
+    }
+}
+
+/// OpenSSH-style `SHA256:` fingerprint from a hex digest of the key blob.
+fn ssh_fingerprint(hex: &str) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes))
+}
+
+/// Host keys a live server sent, with size, fingerprint and proof status.
+fn host_key_lines(fs: &[&Finding], snapshot: &Snapshot) -> Vec<String> {
+    let mut out: Vec<String> = fs
+        .iter()
+        .flat_map(|f| f.evidence.iter())
+        .filter_map(|id| snapshot.observations.iter().find(|o| &o.id == id))
+        .filter_map(|o| match &o.facts {
+            Facts::Key { algorithm, bits, fingerprint, binding: b @ (Binding::ProvedPossession | Binding::Presented), .. } => {
+                let size = bits.map(|b| format!(" {b}-bit")).unwrap_or_default();
+                let proof = if *b == Binding::ProvedPossession { "signature verified" } else { "signature NOT verified" };
+                Some(format!("{}{size} {} ({proof})", alg_name(algorithm), ssh_fingerprint(fingerprint)))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Debian release a target's SSH server reported, if any.
+fn debian(snapshot: &Snapshot, target: &str) -> Option<u32> {
+    snapshot.observations.iter().find_map(|o| match &o.facts {
+        Facts::Software { product, version, .. } if o.target == target && product == "DEBIAN" => version.first().copied(),
+        _ => None,
+    })
 }
 
 fn ssh_kex_target(profile: Profile) -> &'static str {
@@ -242,28 +301,44 @@ fn has(fs: &[&Finding], rule: &str) -> bool {
     fs.iter().any(|f| f.rule == rule)
 }
 
-fn issue(kind: &Kind, fs: &[&Finding], profile: Profile) -> Issue {
+fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) -> Issue {
     let weak = weak_list(fs, profile);
     let local = |label: &str| label == "this machine";
     let (title, details, fix): (String, Vec<String>, Vec<String>) = match kind {
         Kind::SshKex(label) => {
             let mlkem = has(fs, "KEX_X25519MLKEM768");
             let mut details = vec![format!("Accepts: {}", join_weak(&weak, false))];
+            let mut pq: Vec<String> = fs
+                    .iter()
+                    .filter(|f| f.rule.starts_with("KEX_") && (f.rule.contains("MLKEM") || f.rule.contains("SNTRUP")))
+                    .map(|f| finding_name(f))
+                    .collect();
+            pq.sort();
+            pq.dedup();
             if has(fs, "PQ_SILENT_FALLBACK") {
-                details.push("Post-quantum mlkem768x25519-sha256 is offered, but any client can still negotiate the methods above.".into());
+                details.push(format!("Post-quantum {} is offered, but any client can still negotiate the methods above.", pq.join(", ")));
             }
             let mut fix = vec![];
             if !mlkem && profile == Profile::ImmediateHybrid {
-                fix.push("Upgrade OpenSSH to 9.9 or later; this server does not offer mlkem768x25519-sha256.".into());
+                let target = fs.first().map(|f| f.target.as_str()).unwrap_or_default();
+                fix.push(match debian(snapshot, target) {
+                    Some(n) if n <= 12 => format!("This server runs Debian {n}, whose OpenSSH predates ML-KEM. Upgrade to Debian 13 (trixie) or later for mlkem768x25519-sha256."),
+                    _ => "Upgrade OpenSSH to 9.9 or later; this server does not offer mlkem768x25519-sha256.".into(),
+                });
             }
-            fix.push(format!("In /etc/ssh/sshd_config, above any `Match` block: `KexAlgorithms {}`", ssh_kex_target(profile)));
+            if !mlkem && profile == Profile::ImmediateHybrid && !pq.is_empty() {
+                fix.push(format!("Until then, in /etc/ssh/sshd_config above any `Match` block: `KexAlgorithms {}`", pq.join(",")));
+                fix.push("After upgrading: `KexAlgorithms mlkem768x25519-sha256`".into());
+            } else {
+                fix.push(format!("In /etc/ssh/sshd_config, above any `Match` block: `KexAlgorithms {}`", ssh_kex_target(profile)));
+            }
             fix.push(format!("Check the config with `sudo sshd -t`, then {}.", restart_sshd(local(label))));
             fix.push("Keep your current session open until a fresh login works. Clients older than OpenSSH 9.9 will no longer connect.".into());
             (format!("SSH server on {label} allows key exchange that is not quantum-safe"), details, fix)
         }
         Kind::SshHostKeys(label) => (
             format!("SSH server on {label} proves its identity with weak host keys"),
-            vec![format!("Host key types: {}", join_weak(&weak, false))],
+            std::iter::once(format!("Host key types: {}", join_weak(&weak, false))).chain(host_key_lines(fs, snapshot)).collect(),
             vec![
                 format!("Remove the `HostKey` lines for those types from /etc/ssh/sshd_config. Keep only: {}.", replacement(profile)),
                 match profile {
@@ -373,10 +448,11 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile) -> Issue {
                 details.push("The post-quantum handshake timed out; a middlebox may be dropping large ClientHello messages.".into());
             }
             let mut fix = vec![];
+            let group = tls_group_target(profile);
             if !hybrid {
-                fix.push("This server does not negotiate X25519MLKEM768: upgrade its TLS library (OpenSSL 3.5+ or equivalent).".into());
+                fix.push(format!("This server does not negotiate {group}: upgrade its TLS library (OpenSSL 3.5+ or equivalent)."));
             }
-            fix.push("Restrict key exchange to X25519MLKEM768 (nginx: `ssl_ecdh_curve X25519MLKEM768;`, or your server's groups/curves setting).".into());
+            fix.push(format!("Restrict key exchange to {group} (nginx: `ssl_ecdh_curve {group};`, Caddy: `curves {}`, HAProxy: `curves {group}`, Apache: `SSLOpenSSLConfCmd Groups {group}`).", group.to_ascii_lowercase()));
             if has(fs, "TLS_LEGACY_VERSION") {
                 fix.push("Allow only TLS 1.3 (nginx: `ssl_protocols TLSv1.3;`).".into());
             }
@@ -392,9 +468,84 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile) -> Issue {
                     format!("{what}: {} ({})", finding_name(f), severity_word(f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity)))
                 })
                 .collect(),
+            match profile {
+                Profile::Cnsa20Strict => vec![
+                    "Reissue the certificate with an ML-DSA-87 key from a CA whose chain is also ML-DSA-87.".into(),
+                ],
+                _ => vec![
+                    "Reissue the certificate with an ECDSA P-384 or RSA 3072+ key (certbot: `--key-type ecdsa --elliptic-curve secp384r1`; Caddy: global `key_type p384`).".into(),
+                    "If the issuing certificate is weak, choose a CA chain with stronger keys. Move to ML-DSA certificates when your CA offers them.".into(),
+                ],
+            },
+        ),
+        Kind::SshClient => {
+            let order: Vec<String> = fs
+                .first()
+                .and_then(|f| f.evidence.first())
+                .and_then(|id| snapshot.observations.iter().find(|o| &o.id == id))
+                .map(|o| match &o.facts {
+                    Facts::Offer { offered, .. } => offered.clone(),
+                    _ => vec![],
+                })
+                .unwrap_or_default();
+            let mlkem = order.iter().any(|a| a == "ssh-kex:mlkem768x25519-sha256");
+            let first_weak = fs.iter().any(|f| f.rule != "SSH_CLIENT_CLASSICAL_FALLBACK" && blocks(f.verdict, profile) && f.severity.is_some());
+            let names: Vec<String> = order.iter().take(6).map(|a| alg_name(a)).collect();
+            let mut details = vec![format!("Offers, in order: {}{}", names.join(", "), if order.len() > 6 { ", …" } else { "" })];
+            if cfg!(target_os = "macos") && std::path::Path::new("/etc/ssh/crypto.conf").exists() {
+                details.push("macOS's /etc/ssh/crypto.conf (`KexAlgorithms ^ecdh-sha2-nistp256`) moves P-256 to the front; your own ~/.ssh/config setting takes precedence over it.".into());
+            }
+            let mut fix = vec![];
+            if mlkem {
+                fix.push("Add at the top of ~/.ssh/config: `Host *` followed by `  KexAlgorithms mlkem768x25519-sha256`".into());
+                fix.push("Servers without ML-KEM will then refuse to connect. If you must reach them, append `,sntrup761x25519-sha512@openssh.com`; append classical methods only per host (`Host oldbox` blocks), knowing those sessions stay exposed.".into());
+            } else {
+                fix.push("This OpenSSH client predates ML-KEM: upgrade it (OpenSSH 9.9+).".into());
+                fix.push("Meanwhile, at the top of ~/.ssh/config: `Host *` followed by `  KexAlgorithms sntrup761x25519-sha512@openssh.com`".into());
+            }
+            fix.push("Check with `ssh -G example.invalid | grep kexalgorithms`, then run pqc again.".into());
+            let title = if first_weak {
+                "Your SSH client prefers key exchange that is not quantum-safe, even with servers that support post-quantum".to_string()
+            } else {
+                "Your SSH client falls back to key exchange that is not quantum-safe".to_string()
+            };
+            (title, details, fix)
+        }
+        Kind::UserCa(file) => (
+            format!("sshd trusts a user certificate authority with a weak key ({})", tilde(file)),
+            vec![join_weak(&weak, false)],
             vec![
-                "Reissue the certificate with an ECDSA P-384 or RSA 3072+ key (certbot: `--key-type ecdsa --elliptic-curve secp384r1`).".into(),
-                "If the issuing certificate is weak, choose a CA chain with stronger keys. Move to ML-DSA certificates when your CA offers them.".into(),
+                format!("Create a replacement CA key: {}.", match profile {
+                    Profile::Cnsa20Strict => "an ML-DSA-87 key, using an OpenSSH build that supports it",
+                    _ => "`ssh-keygen -t ecdsa -b 384 -f user_ca_p384`",
+                }),
+                format!("Re-sign user certificates with it; during the switch list both CA keys in {}.", tilde(file)),
+                "Then remove the old CA key and restart sshd. Certificates signed by it stop working.".into(),
+            ],
+        ),
+        Kind::AgeKeys(file) => (
+            format!("age identities in {} are not quantum-safe; files encrypted to them can be recorded now and decrypted later", tilde(file)),
+            vec![join_weak(&weak, true)],
+            vec![
+                "Create a post-quantum identity with age 1.3+: `age-keygen -pq -o keys-pq.txt` (its recipient starts with `age1pq1`).".into(),
+                "Re-encrypt to the new recipient. With sops: add it to .sops.yaml, run `sops updatekeys <file>` for each file, then remove the old recipient and run it again.".into(),
+                "Keep the old identity until nothing is encrypted to it. Copies already encrypted to it elsewhere (backups, git history) stay exposed.".into(),
+            ],
+        ),
+        Kind::WireGuard(file) => (
+            format!("WireGuard tunnel in {} uses X25519 key exchange only", tilde(file)),
+            vec!["WireGuard has no post-quantum key exchange; a pre-shared key mixed into each handshake is its quantum-resistant layer.".into()],
+            vec![
+                "For each [Peer], generate a key with `wg genpsk` and set `PresharedKey` on both ends, delivering it out of band (not over the tunnel).".into(),
+                "Or run Rosenpass alongside WireGuard to rotate pre-shared keys with ML-KEM.".into(),
+            ],
+        ),
+        Kind::Tailscale => (
+            "Tailscale traffic between your machines uses X25519 key exchange only".into(),
+            vec!["Tailscale's WireGuard data plane has no post-quantum key exchange or pre-shared key option.".into()],
+            vec![
+                "Nothing to configure yet; watch Tailscale's release notes.".into(),
+                "Meanwhile, don't rely on the tunnel alone for confidentiality: use SSH and TLS with post-quantum key exchange inside it (Tailscale Serve's HTTPS negotiates X25519MLKEM768).".into(),
             ],
         ),
     };
@@ -447,6 +598,8 @@ fn reason_text(r: Reason) -> &'static str {
         Reason::HandshakeFailed => "TLS handshake failed",
         Reason::ClientUnsupported => "not testable with this client",
         Reason::UnrecognizedAlgorithm => "uses an algorithm pqc does not recognize",
+        Reason::DynamicSource => "keys come from a command pqc does not run; check that source by hand",
+        Reason::NothingToExamine => "nothing was declared to examine",
     }
 }
 
@@ -460,7 +613,7 @@ pub fn report(snapshot: &Snapshot, a: &Assessment) -> Report {
     let mut issues: Vec<Issue> = groups
         .iter()
         .filter(|(_, fs)| fs.iter().any(|f| actionable(f, a.profile)))
-        .map(|(k, fs)| issue(k, fs, a.profile))
+        .map(|(k, fs)| issue(k, fs, a.profile, snapshot))
         .collect();
     issues.sort_by(|x, y| (x.category, rank(x.severity), x.conditional, &x.title).cmp(&(y.category, rank(y.severity), y.conditional, &y.title)));
 

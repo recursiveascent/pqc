@@ -33,7 +33,7 @@ pub enum Mode {
     Active,
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSpec {
     /// Directories or files whose SSH and X.509 material is inspected.
@@ -49,6 +49,15 @@ pub struct LocalSpec {
     /// are followed because sshd follows them.
     #[serde(default)]
     pub authorized_keys: Vec<PathBuf>,
+    /// Captured `ssh -G` output: the SSH client's effective configuration.
+    #[serde(default)]
+    pub ssh_g: Option<PathBuf>,
+    /// WireGuard configuration files (wg-quick format).
+    #[serde(default)]
+    pub wireguard: Vec<PathBuf>,
+    /// Tailscale is running on this machine.
+    #[serde(default)]
+    pub tailscale: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

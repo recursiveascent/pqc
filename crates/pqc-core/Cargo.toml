@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aws-lc-rs = "1.19.0"
 base64 = "0.23.1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = "0.23.47"

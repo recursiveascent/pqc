@@ -20,21 +20,27 @@ pub(crate) fn read_string<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 /// Enforces the minimum interval between handshake starts.
-pub(crate) struct Pacer(Option<Instant>);
+pub(crate) struct Pacer {
+    last: Option<Instant>,
+    gap: Duration,
+}
 
 impl Pacer {
     pub(crate) fn new() -> Pacer {
-        Pacer(None)
+        Pacer { last: None, gap: Duration::from_millis(LIMITS.min_start_interval_ms) }
+    }
+    /// No pacing: for this machine's own listeners.
+    fn unpaced() -> Pacer {
+        Pacer { last: None, gap: Duration::ZERO }
     }
     pub(crate) fn wait(&mut self) {
-        let gap = Duration::from_millis(LIMITS.min_start_interval_ms);
-        if let Some(last) = self.0 {
+        if let Some(last) = self.last {
             let since = last.elapsed();
-            if since < gap {
-                std::thread::sleep(gap - since);
+            if since < self.gap {
+                std::thread::sleep(self.gap - since);
             }
         }
-        self.0 = Some(Instant::now());
+        self.last = Some(Instant::now());
     }
 }
 
@@ -46,6 +52,7 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
     // trivially satisfies the per-host and per-IP limits; run distinct IPs
     // concurrently (up to 8) if inventories grow large.
     let mut pacer = Pacer::new();
+    let mut own = Pacer::unpaced();
     for t in inv.targets.iter().filter(|t| plan.targets.contains(&t.id)) {
         if let Some(spec) = &t.local {
             progress("Reading SSH keys, SSH configuration and certificates on this machine");
@@ -79,9 +86,10 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
                 Transport::Tls => "TLS (about 30 handshakes, one per second)",
             };
             progress(&format!("Probing {what} on {}", if ep.host == ip.to_string() { addr.to_string() } else { format!("{} ({addr})", ep.host) }));
+            let pacer = if t.id.starts_with(crate::discover::LOCAL_ID) { &mut own } else { &mut pacer };
             match ep.transport {
-                Transport::Ssh => ssh::probe(&t.id, addr, policy, &mut pacer, &mut ev),
-                Transport::Tls => tls::probe(&t.id, addr, sni, policy, &mut pacer, &mut ev),
+                Transport::Ssh => ssh::probe(&t.id, addr, policy, pacer, &mut ev),
+                Transport::Tls => tls::probe(&t.id, addr, sni, policy, pacer, &mut ev),
             }
         }
     }

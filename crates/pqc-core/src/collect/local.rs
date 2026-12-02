@@ -1,6 +1,7 @@
 //! Local host inspection: OpenSSH key files, authorized_keys, known_hosts,
-//! `sshd -T` output, and X.509 certificates and trust stores. Never prompts
-//! for passphrases or decrypts; private sections are not parsed.
+//! `sshd -T` and `ssh -G` output, X.509 certificates and trust stores, age
+//! identities, and WireGuard/Tailscale tunnels. Never prompts for
+//! passphrases or decrypts; private sections are not parsed.
 
 use super::read_string;
 use crate::evidence::{Binding, Check, Evidence, Facts, Outcome, Reason, Role, Axis, context};
@@ -45,19 +46,52 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     if let Some(p) = &spec.sshd_t {
         sshd_t(&mut c, p);
     }
+    if let Some(p) = &spec.ssh_g {
+        ssh_g(&mut c, p);
+    }
+    for p in &spec.wireguard {
+        wireguard(&mut c, p);
+    }
+    if spec.tailscale {
+        let ctx = context("tailscale", &[]);
+        let alg = c.policy.recognize("vpn-kex", "wireguard");
+        c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
+            row: "tailscale".into(),
+            axis: Axis::Kex,
+            offered: vec![],
+            selected: Some(alg),
+            outcome: Outcome::Configured,
+        });
+    }
+    let empty = spec.roots.is_empty()
+        && spec.trust_stores.is_empty()
+        && spec.authorized_keys.is_empty()
+        && spec.sshd_t.is_none()
+        && spec.ssh_g.is_none()
+        && spec.wireguard.is_empty()
+        && !spec.tailscale;
+    if empty {
+        let ctx = context("local-scope", &[target]);
+        c.ev.cover(target, &ctx, target, Check::Scope, true, false, Reason::NothingToExamine);
+    }
+}
+
+/// Read a regular file of bounded size as text.
+fn read_bounded(path: &Path) -> std::io::Result<String> {
+    let m = fs::metadata(path)?;
+    if !m.is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if m.len() > LIMITS.max_file_bytes {
+        return Err(std::io::Error::new(ErrorKind::FileTooLarge, "too large"));
+    }
+    fs::read_to_string(path)
 }
 
 fn explicit_authorized_keys(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
     let ctx = context("file", &[&loc]);
-    let read = fs::metadata(path).and_then(|m| {
-        if m.len() > LIMITS.max_file_bytes {
-            Err(std::io::Error::new(ErrorKind::FileTooLarge, "too large"))
-        } else {
-            fs::read_to_string(path)
-        }
-    });
-    match read {
+    match read_bounded(path) {
         Ok(text) => {
             authorized_keys(c, &ctx, &loc, &text);
             c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
@@ -73,6 +107,7 @@ fn io_reason(e: &std::io::Error) -> Reason {
     match e.kind() {
         ErrorKind::NotFound => Reason::NotFound,
         ErrorKind::PermissionDenied => Reason::AccessDenied,
+        ErrorKind::FileTooLarge => Reason::TooLarge,
         _ => Reason::ParseError,
     }
 }
@@ -101,7 +136,8 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
             }
             let ctx = context("file", &[&path.to_string_lossy()]);
             let Ok(rd) = fs::read_dir(&real) else {
-                c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::FileRead, false, false, Reason::AccessDenied);
+                let required = trust_set.is_some();
+                c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::FileRead, required, false, Reason::AccessDenied);
                 continue;
             };
             let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -151,6 +187,8 @@ fn file(c: &mut Ctx, path: &Path, len: u64, trust_set: Option<&H>) {
         authorized_keys(c, &ctx, &loc, &text)
     } else if KNOWN_HOSTS.contains(&name.as_str()) {
         known_hosts(c, &ctx, &loc, &text)
+    } else if text.contains("AGE-SECRET-KEY-") {
+        age_identities(c, &ctx, &loc, &text)
     } else if text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
         openssh_private(c, &ctx, &loc, &text, role)
     } else if text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
@@ -353,9 +391,30 @@ pub(crate) fn x509_key(policy: &Policy, der: &[u8]) -> Option<KeyInfo> {
     };
     let bits = match spki.parsed() {
         Ok(x509_parser::public_key::PublicKey::RSA(rsa)) => Some(rsa.key_size() as u32),
+        // RSASSA-PSS keys carry the same RSAPublicKey structure.
+        _ if oid == "1.2.840.113549.1.1.10" => rsa_modulus_bits(&spki.subject_public_key.data),
         _ => None,
     };
     Some(KeyInfo { algorithm, bits, fingerprint: sha256_hex(spki.raw) })
+}
+
+/// Modulus size from a DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, ... }`.
+fn rsa_modulus_bits(der: &[u8]) -> Option<u32> {
+    fn tlv(b: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        if *b.first()? != tag {
+            return None;
+        }
+        let (len, hdr) = match *b.get(1)? {
+            l if l < 0x80 => (l as usize, 2),
+            0x81 => (*b.get(2)? as usize, 3),
+            0x82 => (u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) as usize, 4),
+            _ => return None,
+        };
+        Some((b.get(hdr..hdr + len)?, b.get(hdr + len..)?))
+    }
+    let (seq, _) = tlv(der, 0x30)?;
+    let (n, _) = tlv(seq, 0x02)?;
+    Some(mpint_bits(n))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,11 +428,18 @@ fn certificates(
     set: Option<&H>,
 ) -> bool {
     let ders: Vec<Vec<u8>> = if bytes.windows(11).any(|w| w == b"-----BEGIN ") {
-        x509_parser::pem::Pem::iter_from_buffer(bytes)
-            .filter_map(Result::ok)
-            .filter(|p| p.label == "CERTIFICATE" || p.label == "TRUSTED CERTIFICATE")
-            .map(|p| p.contents)
-            .collect()
+        let mut ders = vec![];
+        for (i, p) in x509_parser::pem::Pem::iter_from_buffer(bytes).enumerate() {
+            match p {
+                Ok(p) if p.label == "CERTIFICATE" || p.label == "TRUSTED CERTIFICATE" => ders.push(p.contents),
+                Ok(_) => {}
+                Err(_) => {
+                    let ploc = format!("{loc}#pem{}", i + 1);
+                    c.ev.cover(c.target, ctx, &ploc, Check::ArtifactParse, set.is_some(), false, Reason::ParseError);
+                }
+            }
+        }
+        ders
     } else {
         vec![bytes.to_vec()]
     };
@@ -394,14 +460,15 @@ fn certificates(
 fn sshd_t(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
     let ctx = context("sshd-t", &[&loc]);
-    let text = match fs::read_to_string(path) {
+    let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
             c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, io_reason(&e));
             return;
         }
     };
-    c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    let complete = text.lines().any(|l| l.starts_with("kexalgorithms "));
+    c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, complete, if complete { Reason::Ok } else { Reason::ParseError });
     let mut host_algs: Option<BTreeSet<String>> = None;
     let mut host_keys = vec![];
     for line in text.lines() {
@@ -425,6 +492,10 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
                 host_algs = Some(classes);
             }
             "hostkey" => host_keys.push(PathBuf::from(v.trim())),
+            "trustedusercakeys" if v.trim() != "none" => user_ca(c, Path::new(v.trim())),
+            "authorizedkeyscommand" if v.trim() != "none" => {
+                c.ev.cover(c.target, &ctx, "sshd AuthorizedKeysCommand", Check::FileRead, true, false, Reason::DynamicSource)
+            }
             _ => {}
         }
     }
@@ -437,7 +508,7 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
             c.ev.cover(c.target, &pctx, &ploc, Check::FileRead, true, false, Reason::ScopeDenied);
             continue;
         }
-        let parsed = fs::read_to_string(&pubpath).ok().and_then(|t| {
+        let parsed = read_bounded(&pubpath).ok().and_then(|t| {
             content_lines(&t).next().and_then(|(_, l)| key_fields(c.policy, l))
         });
         let Some(k) = parsed else {
@@ -449,6 +520,124 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
         });
         let binding = if offered { Binding::Configured } else { Binding::Unbound };
         key_obs(c, &ctx, &ploc, Role::SshHostKey, k, binding, Some(ctx.clone()));
+    }
+}
+
+/// CA keys sshd accepts as signers of user certificates.
+fn user_ca(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let ctx = context("file", &[&loc]);
+    match read_bounded(path) {
+        Ok(text) => {
+            c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
+            for (n, line) in content_lines(&text) {
+                let lloc = format!("{loc}:{n}");
+                match key_fields(c.policy, line) {
+                    Some(k) => key_obs(c, &ctx, &lloc, Role::SshUserCa, k, Binding::Accepted, Some(ctx.clone())),
+                    None => c.ev.cover(c.target, &ctx, &lloc, Check::ArtifactParse, true, false, Reason::ParseError),
+                }
+            }
+        }
+        Err(e) => c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, io_reason(&e)),
+    }
+}
+
+/// Effective SSH client configuration captured with `ssh -G`. The order of
+/// `kexalgorithms` is the client's preference.
+fn ssh_g(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let ctx = context("ssh-G", &[&loc]);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, io_reason(&e));
+            return;
+        }
+    };
+    let Some(list) = text.lines().find_map(|l| l.strip_prefix("kexalgorithms ")) else {
+        c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, Reason::ParseError);
+        return;
+    };
+    c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    let offered = list.trim().split(',').filter(|a| !a.is_empty()).map(|a| c.policy.recognize("ssh-kex", a)).collect();
+    c.ev.observe(c.target, &ctx, &loc, Role::SshClientKex, Facts::Offer {
+        row: "ssh-G".into(),
+        axis: Axis::Kex,
+        offered,
+        selected: None,
+        outcome: Outcome::Configured,
+    });
+}
+
+/// age identity files: `# public key: age1…` comments precede each
+/// `AGE-SECRET-KEY-…` line. Only the prefix of a secret line is examined.
+fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
+    let mut public: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if let Some(p) = line.strip_prefix("# public key:") {
+            public = Some(p.trim());
+            continue;
+        }
+        if !line.starts_with("AGE-") {
+            continue;
+        }
+        let lloc = format!("{loc}:{}", i + 1);
+        let kind = if line.starts_with("AGE-PLUGIN-") {
+            "plugin"
+        } else if line.starts_with("AGE-SECRET-KEY-PQ-1") || public.is_some_and(|p| p.starts_with("age1pq1")) {
+            "mlkem768x25519"
+        } else if line.starts_with("AGE-SECRET-KEY-1") {
+            "x25519"
+        } else {
+            "unrecognized"
+        };
+        let fingerprint = match public.take() {
+            Some(p) => sha256_hex(p.as_bytes()),
+            None => crate::hash("pqc/age-identity/v1", &(loc, i + 1)),
+        };
+        let k = KeyInfo { algorithm: c.policy.recognize("age", kind), bits: None, fingerprint };
+        key_obs(c, ctx, &lloc, Role::FileEncryptionKey, k, Binding::Accepted, None);
+    }
+    true
+}
+
+/// wg-quick configuration: each `[Peer]` is a separate tunnel whose
+/// handshake is X25519 unless a `PresharedKey` is mixed in.
+fn wireguard(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let fctx = context("file", &[&loc]);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, false, io_reason(&e));
+            return;
+        }
+    };
+    c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    let mut peers: Vec<(usize, bool)> = vec![];
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("[peer]") {
+            peers.push((i + 1, false));
+        } else if line.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("presharedkey"))
+            && let Some(p) = peers.last_mut()
+        {
+            p.1 = true;
+        }
+    }
+    wipe(&mut text.into_bytes());
+    for (n, psk) in peers {
+        let lloc = format!("{loc}:{n}");
+        let ctx = context("wireguard-peer", &[&lloc]);
+        let alg = c.policy.recognize("vpn-kex", if psk { "wireguard-psk" } else { "wireguard" });
+        c.ev.observe(c.target, &ctx, &lloc, Role::VpnKex, Facts::Offer {
+            row: "wireguard".into(),
+            axis: Axis::Kex,
+            offered: vec![],
+            selected: Some(alg),
+            outcome: Outcome::Configured,
+        });
     }
 }
 
@@ -491,7 +680,7 @@ mod tests {
         )
         .unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![] }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![], ..Default::default() }, p, &mut ev);
         let keys: Vec<_> = ev.observations.iter().filter_map(|o| match &o.facts {
             Facts::Key { algorithm, bits, .. } => Some((algorithm.clone(), *bits)),
             _ => None,
@@ -514,7 +703,7 @@ mod tests {
         fs::write(store.join("abc123-authorized_keys"), ED25519).unwrap();
         std::os::unix::fs::symlink(store.join("abc123-authorized_keys"), etc.join("paul")).unwrap();
         let mut ev = Evidence::default();
-        let spec = LocalSpec { roots: vec![etc.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![etc.join("paul")] };
+        let spec = LocalSpec { roots: vec![etc.clone()], trust_stores: vec![], sshd_t: None, authorized_keys: vec![etc.join("paul")], ..Default::default() };
         collect("t", &spec, p, &mut ev);
         let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
         assert!(a.findings.iter().any(|f| f.rule == "WEAK_TRUST_SET" && f.role == Role::SshUserAuth));
@@ -534,7 +723,7 @@ mod tests {
             d.display()
         )).unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: Some(t), authorized_keys: vec![] }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: Some(t), authorized_keys: vec![], ..Default::default() }, p, &mut ev);
         let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);
         assert!(snap.partial(), "host key outside the roots is a required gap");
         let a = evaluate(&snap, p, Profile::ImmediateHybrid);
@@ -551,6 +740,115 @@ mod tests {
         assert!(a.findings.iter().any(|f| f.rule == "WEAK_TRUST_SET" && f.role == Role::SshUserAuth));
     }
 
+    fn spec(roots: Vec<PathBuf>) -> LocalSpec {
+        LocalSpec { roots, ..Default::default() }
+    }
+
+    fn rules(a: &crate::policy::Assessment) -> Vec<(String, Option<crate::Tier>, crate::Verdict)> {
+        a.findings.iter().map(|f| (f.rule.clone(), f.severity, f.verdict)).collect()
+    }
+
+    #[test]
+    fn ssh_client_order_decides_negotiation() {
+        let p = Policy::embedded();
+        let d = tmpdir("sshg");
+        let g = d.join("ssh-G.txt");
+        fs::write(&g, "user u\nkexalgorithms ecdh-sha2-nistp256,mlkem768x25519-sha256,curve25519-sha256,ext-info-c\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { ssh_g: Some(g), ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        let r = rules(&a);
+        // P-256 ahead of ML-KEM is what clients negotiate with PQ servers.
+        assert!(r.contains(&("KEX_P256".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
+        assert!(r.contains(&("SSH_CLIENT_CLASSICAL_FALLBACK".into(), Some(crate::Tier::P2), crate::Verdict::Fail)));
+        assert!(r.contains(&("KEX_X25519MLKEM768".into(), Some(crate::Tier::P3), crate::Verdict::Pass)));
+        assert!(a.findings.iter().all(|f| f.role == Role::SshClientKex));
+    }
+
+    #[test]
+    fn age_identities_classified_without_reading_secrets() {
+        let p = Policy::embedded();
+        let d = tmpdir("age");
+        fs::write(
+            d.join("keys.txt"),
+            "# created: 2026-01-01\n# public key: age1gnx07htcter9wz26dkzkhjkqc0ajlcj4x002fp6depa65dkc99yqdk43hj\nAGE-SECRET-KEY-1QQQQSECRETMATERIALQQQQ\n\
+             # public key: age1pq1examplerecipient\nAGE-SECRET-KEY-PQ-1QQQQSECRETMATERIALQQQQ\n",
+        )
+        .unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &spec(vec![d]), p, &mut ev);
+        assert!(!crate::canonical(&ev.observations).windows(6).any(|w| w == b"SECRET"));
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        let r = rules(&a);
+        assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
+        assert!(r.contains(&("KEX_X25519MLKEM768".into(), Some(crate::Tier::P3), crate::Verdict::Pass)));
+    }
+
+    #[test]
+    fn sshd_user_ca_and_dynamic_key_sources() {
+        let p = Policy::embedded();
+        let d = tmpdir("userca");
+        fs::write(d.join("user_ca.pub"), ED25519).unwrap();
+        let t = d.join("sshd-T.txt");
+        fs::write(&t, format!(
+            "kexalgorithms mlkem768x25519-sha256\ntrustedusercakeys {}\nauthorizedkeyscommand /usr/bin/fetch-keys %u\n",
+            d.join("user_ca.pub").display()
+        )).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { sshd_t: Some(t), ..Default::default() }, p, &mut ev);
+        assert!(ev.coverage.iter().any(|c| c.reason == Reason::DynamicSource && c.gap()));
+        let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);
+        assert!(snap.partial());
+        let a = evaluate(&snap, p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.role == Role::SshUserCa && f.rule == "AUTH_ED25519" && f.verdict == crate::Verdict::Fail));
+        assert!(a.findings.iter().any(|f| f.role == Role::SshUserCa && f.rule == "WEAK_TRUST_SET"));
+    }
+
+    #[test]
+    fn wireguard_peers_with_and_without_psk() {
+        let p = Policy::embedded();
+        let d = tmpdir("wg");
+        let conf = d.join("wg0.conf");
+        fs::write(&conf, "[Interface]\nPrivateKey = aaaa\n\n[Peer]\nPublicKey = bbbb\n\n[Peer]\nPublicKey = cccc\nPresharedKey = dddd\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { wireguard: vec![conf], tailscale: true, ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        let r = rules(&a);
+        assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
+        assert!(r.contains(&("KEX_WIREGUARD_PSK".into(), Some(crate::Tier::P3), crate::Verdict::Stopgap)));
+        let ts = a.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+        assert!(ts.role.depends_on_others());
+    }
+
+    #[test]
+    fn rsa_pss_size_and_strict_unknown_size() {
+        let p = Policy::embedded();
+        let der = x509_parser::pem::Pem::iter_from_buffer(include_bytes!("../../tests/fixtures/rsa_pss2048.pem"))
+            .next()
+            .unwrap()
+            .unwrap()
+            .contents;
+        let k = x509_key(p, &der).unwrap();
+        assert_eq!((k.algorithm.as_str(), k.bits), ("x509-spki:1.2.840.113549.1.1.10", Some(2048)));
+        // RSA of any size fails the strict profile, so an unknown size does too.
+        assert_eq!(p.rules["AUTH_RSA_BITS_UNKNOWN"].profiles[&Profile::Cnsa20Strict].1, crate::Verdict::Fail);
+    }
+
+    #[test]
+    fn empty_scope_and_broken_pem_are_gaps() {
+        let p = Policy::embedded();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec::default(), p, &mut ev);
+        assert!(Snapshot::seal("s".into(), "p".into(), vec![], ev).partial());
+        let d = tmpdir("pem");
+        let bundle = d.join("bundle.pem");
+        fs::write(&bundle, format!("{}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n", include_str!("../../tests/fixtures/rsa_pss2048.pem"))).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { trust_stores: vec![bundle], ..Default::default() }, p, &mut ev);
+        assert!(ev.observations.len() == 1, "the valid certificate is still read");
+        assert!(Snapshot::seal("s".into(), "p".into(), vec![], ev).partial());
+    }
+
     #[test]
     fn encrypted_openssh_key_yields_outer_public_without_passphrase() {
         let p = Policy::embedded();
@@ -560,7 +858,7 @@ mod tests {
         fs::write(d.join("id_ed25519.pub"), ENCRYPTED_ED25519_PUB).unwrap();
         fs::write(d.join("key.pem"), "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n").unwrap();
         let mut ev = Evidence::default();
-        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: None, authorized_keys: vec![] }, p, &mut ev);
+        collect("t", &LocalSpec { roots: vec![d], trust_stores: vec![], sshd_t: None, authorized_keys: vec![], ..Default::default() }, p, &mut ev);
         assert!(ev.coverage.iter().any(|c| c.reason == Reason::OuterPublicUnverified && c.complete));
         assert!(ev.coverage.iter().any(|c| c.reason == Reason::EncryptedAlgorithmUnknown));
         let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);

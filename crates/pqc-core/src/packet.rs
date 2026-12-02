@@ -86,12 +86,17 @@ fn template_for(f: &Finding) -> &'static str {
     match f.role {
         Role::SshKex => "ssh-kex-enforcement.v1",
         Role::SshHostKey => "ssh-host-auth-rotation.v1",
-        Role::SshUserAuth => "ssh-user-key-rotation.v1",
+        Role::SshUserAuth | Role::SshUserCa => "ssh-user-key-rotation.v1",
         Role::SshKnownHost | Role::SshHostCa => "ssh-known-hosts-trust.v1",
         Role::TlsKex | Role::TlsVersion => "tls-kex-enforcement.v1",
         Role::TlsLeaf | Role::TlsChain => "tls-cert-rotation.v1",
         Role::X509Anchor | Role::X509Cert => "x509-trust-store.v1",
-        Role::SshClientKey | Role::Software => "evidence-gathering.v1",
+        Role::SshClientKey
+        | Role::SshClientKex
+        | Role::FileEncryptionKey
+        | Role::VpnKex
+        | Role::ManagedVpnKex
+        | Role::Software => "evidence-gathering.v1",
     }
 }
 
@@ -206,7 +211,7 @@ mod tests {
     use crate::policy::evaluate;
     use crate::scope::Inventory;
 
-    /// Build a cleartext KEXINIT packet body with arbitrary name-lists.
+    /// Build a KEXINIT payload with arbitrary name-lists.
     fn kexinit(kex: &str, host: &str) -> Vec<u8> {
         let mut p = vec![20u8];
         p.extend([7u8; 16]);
@@ -216,10 +221,7 @@ mod tests {
         }
         p.push(0);
         p.extend([0u8; 4]);
-        let mut pkt = vec![4u8];
-        pkt.extend(p);
-        pkt.extend([0u8; 4]);
-        pkt
+        p
     }
 
     #[test]
