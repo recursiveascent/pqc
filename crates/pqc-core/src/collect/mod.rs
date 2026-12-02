@@ -4,6 +4,7 @@
 mod local;
 pub(crate) mod ssh;
 mod tls;
+mod webconf;
 
 use crate::evidence::{Check, Evidence, Reason, context};
 use crate::policy::Policy;
