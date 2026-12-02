@@ -12,8 +12,14 @@ pqc example.com:8443 10.0.0.5:2222
 
 `pqc` finds what to look at by itself: your SSH keys, `authorized_keys` (wherever sshd's
 `AuthorizedKeysFile` points, symlinks included), `known_hosts`, SSH host keys, sshd's effective
-configuration (via `sshd -T` when run as root), the system trust store, and any SSH or TLS
-service listening on this machine. Hosts you name are probed with protocol handshakes only.
+configuration (via `sshd -T` when run as root, including `TrustedUserCAKeys`), your SSH client's
+key exchange order (`ssh -G`), age/sops identities, WireGuard configs and Tailscale, nginx, Caddy,
+HAProxy and Apache TLS settings, the system trust store, and every TCP listener on this machine
+that answers SSH or TLS. Hosts you name are probed with protocol handshakes only: for SSH, a key
+exchange per host-key type up to the server's signed reply (host keys are verified, never
+authenticated to); for TLS, about 30 handshakes, including raw ClientHellos for groups and
+versions the built-in TLS library cannot speak. Running as root examines every account in the
+OS account database.
 
 On a terminal it prints what to fix first, with exact steps, and what changed since the last
 check. Piped (or with `--json`) it prints one JSON response for scripts and agents. Results
@@ -61,7 +67,12 @@ exact DNS names or IPs; connections go only to resolved addresses that appear in
 
 - `roots`: walked for `authorized_keys`, `known_hosts`, `*.pub`, OpenSSH private keys (outer public key only, never decrypted), and PEM/DER certificates.
 - `trust_stores`: every certificate inside is a trust anchor; one weak anchor makes the whole store `P0_CRITICAL`.
-- `sshd_t`: output of `sshd -T` (effective server config). Supplies `KexAlgorithms`, `PubkeyAcceptedAlgorithms`, and `HostKey` bindings; host key `.pub` files must lie under a root.
+- `sshd_t`: output of `sshd -T` (effective server config). Supplies `KexAlgorithms`, `PubkeyAcceptedAlgorithms`, `TrustedUserCAKeys`, and `HostKey` bindings; host key `.pub` files must lie under a root. An `AuthorizedKeysCommand` is reported as unchecked.
+- `ssh_g`: output of `ssh -G <host>` (effective client config); the order of `KexAlgorithms` decides what the client negotiates.
+- `wireguard`: wg-quick config files; each `[Peer]` without a `PresharedKey` is X25519-only.
+- `tailscale`: `true` if Tailscale runs here.
+- `web`: `[{"server": "nginx" | "caddy" | "haproxy" | "apache", "config": "/etc/nginx/nginx.conf"}]`; includes are followed.
+- A local target with none of these is reported as unchecked rather than passing.
 
 ## Other commands
 

@@ -52,6 +52,9 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     for p in &spec.wireguard {
         wireguard(&mut c, p);
     }
+    for w in &spec.web {
+        super::webconf::collect(target, w.server, &w.config, policy, c.ev);
+    }
     if spec.tailscale {
         let ctx = context("tailscale", &[]);
         let alg = c.policy.recognize("vpn-kex", "wireguard");
@@ -69,6 +72,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         && spec.sshd_t.is_none()
         && spec.ssh_g.is_none()
         && spec.wireguard.is_empty()
+        && spec.web.is_empty()
         && !spec.tailscale;
     if empty {
         let ctx = context("local-scope", &[target]);
@@ -103,7 +107,7 @@ fn explicit_authorized_keys(c: &mut Ctx, path: &Path) {
     }
 }
 
-fn io_reason(e: &std::io::Error) -> Reason {
+pub(crate) fn io_reason(e: &std::io::Error) -> Reason {
     match e.kind() {
         ErrorKind::NotFound => Reason::NotFound,
         ErrorKind::PermissionDenied => Reason::AccessDenied,
@@ -214,7 +218,7 @@ fn file(c: &mut Ctx, path: &Path, len: u64, trust_set: Option<&H>) {
 }
 
 /// Overwrite buffers that may have held private key material.
-fn wipe(buf: &mut [u8]) {
+pub(crate) fn wipe(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned, exclusive reference.
         unsafe { std::ptr::write_volatile(b, 0) };

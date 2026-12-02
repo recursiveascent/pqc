@@ -390,6 +390,10 @@ pub fn this_machine(state: &Path) -> Discovery {
             ssh_g,
             wireguard,
             tailscale,
+            web: crate::collect::webconf::discover()
+                .into_iter()
+                .map(|(server, config)| crate::scope::WebConfig { server, config })
+                .collect(),
         }),
         endpoint: None,
     });
@@ -407,9 +411,15 @@ pub fn this_machine(state: &Path) -> Discovery {
         // No listener table available: fall back to sshd's ports and 443.
         candidates = ssh_ports.iter().chain([&443]).map(|p| SocketAddr::new(loopback, *p)).collect();
     }
+    // Silent services hold each check until its read timeout, so check
+    // listeners concurrently.
+    let kinds: Vec<Option<Transport>> = std::thread::scope(|s| {
+        let handles: Vec<_> = candidates.iter().map(|a| s.spawn(move || classify(*a))).collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
     let mut listening = false;
-    for addr in candidates {
-        let Some(transport) = classify(addr) else { continue };
+    for (addr, transport) in candidates.into_iter().zip(kinds) {
+        let Some(transport) = transport else { continue };
         let kind = if transport == Transport::Ssh { "ssh" } else { "tls" };
         listening |= transport == Transport::Ssh;
         let ip = addr.ip();
@@ -418,7 +428,10 @@ pub fn this_machine(state: &Path) -> Discovery {
         } else {
             format!("{LOCAL_ID}-{kind}-{}", target_id(&ip.to_string(), addr.port()))
         };
-        d.targets.push(endpoint_target(id, &user, transport, &ip.to_string(), addr.port(), vec![ip]));
+        // IPv4 and IPv6 wildcards on one port are one service, reached once.
+        if !d.targets.iter().any(|t| t.id == id) {
+            d.targets.push(endpoint_target(id, &user, transport, &ip.to_string(), addr.port(), vec![ip]));
+        }
     }
     if !listening {
         d.notes.push("No SSH server is listening on this machine.".into());

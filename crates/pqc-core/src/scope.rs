@@ -33,6 +33,23 @@ pub enum Mode {
     Active,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum WebServer {
+    Nginx,
+    Caddy,
+    Haproxy,
+    Apache,
+}
+
+/// A web server's main configuration file; includes are followed.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    pub server: WebServer,
+    pub config: PathBuf,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSpec {
@@ -58,6 +75,9 @@ pub struct LocalSpec {
     /// Tailscale is running on this machine.
     #[serde(default)]
     pub tailscale: bool,
+    /// Web server configurations whose TLS settings are read.
+    #[serde(default)]
+    pub web: Vec<WebConfig>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

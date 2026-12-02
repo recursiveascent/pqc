@@ -3,7 +3,7 @@
 //! defaults are left to the live probe. Certificate files are read for their
 //! CERTIFICATE blocks only, and private key files are never opened.
 
-use super::local::x509_key;
+use super::local::{io_reason, wipe, x509_key};
 use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
@@ -12,18 +12,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Server {
-    Nginx,
-    Caddy,
-    Haproxy,
-    Apache,
-}
+pub(crate) use crate::scope::WebServer as Server;
 
 impl Server {
     fn row(self) -> &'static str {
@@ -58,7 +52,6 @@ const MAX_FILES: usize = 200;
 const MAX_NESTING: usize = 64;
 
 /// Standard config locations that exist on this machine.
-#[allow(dead_code)]
 pub(crate) fn discover() -> Vec<(Server, PathBuf)> {
     LOCATIONS
         .iter()
@@ -68,7 +61,6 @@ pub(crate) fn discover() -> Vec<(Server, PathBuf)> {
 }
 
 /// Record the TLS settings of one web server's configuration and its includes.
-#[allow(dead_code)]
 pub(crate) fn collect(target: &str, server: Server, path: &Path, policy: &Policy, ev: &mut Evidence) {
     let mut w = Walk { target, server, policy, ev, files: 0 };
     let Some(text) = w.read(path, true) else { return };
@@ -293,22 +285,6 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, Reason> {
         return Err(Reason::TooLarge);
     }
     Ok(buf)
-}
-
-fn io_reason(e: &std::io::Error) -> Reason {
-    match e.kind() {
-        ErrorKind::NotFound => Reason::NotFound,
-        ErrorKind::PermissionDenied => Reason::AccessDenied,
-        _ => Reason::ParseError,
-    }
-}
-
-/// Overwrite buffers that may have held private key material.
-fn wipe(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, exclusive reference.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
 }
 
 /// Expand one `*` in the final path component, or list a directory.

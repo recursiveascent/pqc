@@ -56,6 +56,7 @@ enum Kind {
     Certificates,
     TlsKex(String),
     TlsCert(String),
+    WebConfig(String),
     SshClient,
     UserCa(String),
     AgeKeys(String),
@@ -96,6 +97,10 @@ pub fn alg_name(id: &str) -> String {
         ("x509-spki", "2.16.840.1.101.3.4.3.18") => "ML-DSA-65",
         ("x509-spki", "2.16.840.1.101.3.4.3.19") => "ML-DSA-87",
         ("x509-spki", _) => "RSA",
+        ("age", "x25519") => "X25519 (age1…)",
+        ("age", "mlkem768x25519") => "ML-KEM-768 + X25519 (age1pq1…)",
+        ("vpn-kex", "wireguard") => "WireGuard X25519",
+        ("vpn-kex", "wireguard-psk") => "WireGuard X25519 + pre-shared key",
         _ => v,
     };
     s.to_string()
@@ -183,6 +188,10 @@ fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
         Role::SshKnownHost | Role::SshHostCa => Kind::KnownHosts(file_of(&f.locator).to_string()),
         Role::X509Anchor => Kind::TrustStore(file_of(&f.locator).to_string()),
         Role::X509Cert => Kind::Certificates,
+        // Findings from web server configuration files carry a path locator.
+        Role::TlsKex | Role::TlsVersion | Role::TlsLeaf | Role::TlsChain if f.locator.starts_with('/') => {
+            Kind::WebConfig(file_of(&f.locator).to_string())
+        }
         Role::TlsKex | Role::TlsVersion => Kind::TlsKex(host_label(snapshot, &f.target, true)),
         Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(host_label(snapshot, &f.target, true)),
         Role::SshClientKex => Kind::SshClient,
@@ -478,6 +487,41 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 ],
             },
         ),
+        Kind::WebConfig(file) => {
+            let mut lines: Vec<(u64, String)> = fs
+                .iter()
+                .filter(|f| actionable(f, profile) && f.algorithm.is_some())
+                .map(|f| {
+                    let n = line_of(&f.locator).unwrap_or("?");
+                    let what = match f.role {
+                        Role::TlsKex => "key exchange",
+                        Role::TlsVersion => "protocol",
+                        Role::TlsLeaf => "certificate key",
+                        _ => "issuing certificate key",
+                    };
+                    (n.parse().unwrap_or(0), format!("line {n}: {what} {} ({})", finding_name(f), severity_word(f.severity)))
+                })
+                .collect();
+            lines.sort();
+            lines.dedup();
+            let group = tls_group_target(profile);
+            let mut fix = vec![format!(
+                "Set key exchange to {group} only (nginx: `ssl_ecdh_curve {group};`, Caddy: `tls {{ curves {} }}`, HAProxy: `curves {group}`, Apache: `SSLOpenSSLConfCmd Groups {group}`).",
+                group.to_ascii_lowercase()
+            )];
+            if has(fs, "TLS_LEGACY_VERSION") {
+                fix.push("Allow only TLS 1.3 (nginx: `ssl_protocols TLSv1.3;`, Caddy: `protocols tls1.3`, HAProxy: `ssl-min-ver TLSv1.3`, Apache: `SSLProtocol TLSv1.3`).".into());
+            }
+            if fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile)) {
+                fix.push("Replace weak certificate keys with ECDSA P-384 or RSA 3072+ (Caddy: global `key_type p384`; certbot: `--key-type ecdsa --elliptic-curve secp384r1`).".into());
+            }
+            fix.push("Test the configuration (`nginx -t`, `caddy validate`, `haproxy -c -f`, `apachectl configtest`), reload, then run pqc again.".into());
+            (
+                format!("TLS settings in {} allow connections that are not quantum-safe", tilde(file)),
+                lines.into_iter().map(|(_, l)| l).collect(),
+                fix,
+            )
+        }
         Kind::SshClient => {
             let order: Vec<String> = fs
                 .first()
@@ -498,7 +542,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             let mut fix = vec![];
             if mlkem {
                 fix.push("Add at the top of ~/.ssh/config: `Host *` followed by `  KexAlgorithms mlkem768x25519-sha256`".into());
-                fix.push("Servers without ML-KEM will then refuse to connect. If you must reach them, append `,sntrup761x25519-sha512@openssh.com`; append classical methods only per host (`Host oldbox` blocks), knowing those sessions stay exposed.".into());
+                fix.push("Servers without ML-KEM will then refuse to connect. If you must reach one, give it its own `Host oldbox` block above `Host *` with the method it supports; those sessions stay exposed.".into());
             } else {
                 fix.push("This OpenSSH client predates ML-KEM: upgrade it (OpenSSH 9.9+).".into());
                 fix.push("Meanwhile, at the top of ~/.ssh/config: `Host *` followed by `  KexAlgorithms sntrup761x25519-sha512@openssh.com`".into());
