@@ -120,7 +120,7 @@ When you omit the subcommand, `pqc` runs `check`.
 |---|---|
 | `pqc [check] [HOST[:PORT] ...] [--profile P] [--json] [--html FILE] [--strict]` | Audit this machine and any named hosts (`host`, `host:port`, `[v6]:port`, `https://...`, `ssh://user@host`). Defaults to SSH port 22 and TLS port 443 when no port is given. |
 | `pqc report [--snapshot N] [--profile P] [--strict] [--as-of UNIX_SEC] [--output FILE]` | Render a standalone HTML report from a saved snapshot (latest by default). Prints HTML to `stdout`, or writes to `FILE` and prints JSON metadata. |
-| `pqc prompt [ISSUE_NUM ...] [--snapshot N] [--profile P]` | Print a remediation prompt for all actionable issues in a snapshot, or for specific numbered issues. |
+| `pqc prompt [ISSUE_NUM ...] [--auto] [--snapshot N] [--profile P]` | Print a remediation prompt for all actionable issues in a snapshot (segmented into automatic fixes and operator actions), only safe automatic fixes (`--auto`), or specific numbered issues. |
 | `pqc scan --inventory FILE\|@HASH [--target ID] [--active] [--profile P] [--request-id ID] [--strict]` | Run a scoped scan from an inventory file or a stored inventory digest (`@HASH`). Pass `--active` to probe network endpoints. |
 | `pqc evaluate --snapshot N --profile P [--strict]` | Re-evaluate an existing snapshot under another profile offline. |
 | `pqc show (inventory \| history \| snapshot N \| assessment N PROFILE) [--as-of UNIX_SEC] [--strict]` | Inspect stored targets, snapshot history, raw evidence, or a profile assessment and gate at a given Unix timestamp. |

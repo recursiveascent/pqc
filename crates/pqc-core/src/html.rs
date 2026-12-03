@@ -6,7 +6,7 @@
 
 use crate::evidence::{Role, Snapshot};
 use crate::policy::{Assessment, Finding, Gate, GateStatus};
-use crate::report::{Category, Issue, Report, alg_name, batch_prompt, issue_prompt, severity_word};
+use crate::report::{Category, Issue, Remediation, Report, Section, alg_name, batch_auto_prompt, batch_prompt, issue_prompt, severity_word};
 use crate::scope::{Mode, Target, Transport};
 use crate::{Tier, Verdict};
 use std::fmt::Write as _;
@@ -55,11 +55,11 @@ pub fn render_html(
         "this machine".to_string()
     };
 
-    let count_cat = |c: Category| report.issues.iter().filter(|i| i.category == c).count();
-    let n_fix_now = count_cat(Category::FixNow);
-    let n_fix_soon = count_cat(Category::FixSoon);
-    let n_waiting = count_cat(Category::WaitingOnOthers);
-    let n_check = count_cat(Category::CheckManually);
+    let count_sec = |s: Section| report.issues.iter().filter(|i| i.section() == s).count();
+    let n_auto = count_sec(Section::Automatic);
+    let n_operator = count_sec(Section::OperatorAction);
+    let n_waiting = count_sec(Section::WaitingOnOthers);
+    let n_check = count_sec(Section::CheckManually);
     let total_issues = report.issues.len();
     let blocking_count = gate.open.len() + gate.expired.len();
     let readiness_total = report.ok + blocking_count;
@@ -73,6 +73,7 @@ pub fn render_html(
     let short_ev = short_hash(&assessment.evidence_hash);
     let short_pol = short_hash(&assessment.policy_hash);
     let all_prompt = batch_prompt(report, assessment.profile, Some(opts.snapshot_id), Some(&heading_targets));
+    let auto_prompt = batch_auto_prompt(report, assessment.profile, Some(opts.snapshot_id), Some(&heading_targets));
 
     // Document head
     o.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
@@ -90,8 +91,16 @@ pub fn render_html(
     o.push_str("<span class=\"brand-mark\">pqc</span>");
     o.push_str("<span class=\"brand-sub\">Post-Quantum Readiness Report</span>");
     o.push_str("</div>\n<div class=\"topbar-actions no-print\">");
+    if let Some(prompt) = &auto_prompt
+        && n_operator > 0
+    {
+        o.push_str("<button type=\"button\" class=\"btn btn-primary copy-btn\" data-label=\"Copy agent prompt (automatic fixes)\" data-copy=\"");
+        write_escaped(&mut o, prompt);
+        o.push_str("\">Copy agent prompt (automatic fixes)</button>");
+    }
     if let Some(prompt) = &all_prompt {
-        o.push_str("<button type=\"button\" class=\"btn btn-primary copy-btn\" data-label=\"Copy agent prompt (all fixes)\" data-copy=\"");
+        let btn_cls = if auto_prompt.is_some() && n_operator > 0 { "btn copy-btn" } else { "btn btn-primary copy-btn" };
+        let _ = write!(o, "<button type=\"button\" class=\"{btn_cls}\" data-label=\"Copy agent prompt (all fixes)\" data-copy=\"");
         write_escaped(&mut o, prompt);
         o.push_str("\">Copy agent prompt (all fixes)</button>");
     }
@@ -166,8 +175,8 @@ pub fn render_html(
 
     // KPI strip
     o.push_str("<section class=\"kpi-grid\" aria-label=\"Summary counts\">\n");
-    write_kpi(&mut o, "fix-now", "Fix Now", n_fix_now, "Immediate action", Some("fix-now"));
-    write_kpi(&mut o, "fix-soon", "Fix Soon", n_fix_soon, "Schedule remediation", Some("fix-soon"));
+    write_kpi(&mut o, "auto", "Automatic Fixes", n_auto, "No key distribution or migration", Some("auto"));
+    write_kpi(&mut o, "operator", "Operator Action", n_operator, "Key rotation or migration", Some("operator"));
     let waiting_hint = if gate.strict { "Counted (--strict)" } else { "Not blocking gate" };
     write_kpi(&mut o, "waiting", "Waiting on Others", n_waiting, waiting_hint, Some("waiting"));
     write_kpi(&mut o, "check", "Check Manually", n_check, "Verify if in use", Some("check"));
@@ -197,12 +206,18 @@ pub fn render_html(
 
     // Batch agent remediation prompt preview
     if let Some(prompt) = &all_prompt {
-        let fix_count = n_fix_now + n_fix_soon;
+        let fix_count = n_auto + n_operator;
         o.push_str("<details class=\"prompt-panel no-print\">\n<summary class=\"prompt-summary\">\n");
+        let breakdown = if n_auto > 0 && n_operator > 0 {
+            format!("{n_auto} automatic, {n_operator} operator action")
+        } else if n_auto > 0 {
+            format!("{n_auto} automatic fix{}", if n_auto == 1 { "" } else { "es" })
+        } else {
+            format!("{fix_count} operator-action fix{}", if fix_count == 1 { "" } else { "es" })
+        };
         let _ = write!(
             o,
-            "<span>Agent remediation prompt <span class=\"prompt-meta\">({fix_count} actionable fix{})</span></span>",
-            if fix_count == 1 { "" } else { "es" }
+            "<span>Agent remediation prompt <span class=\"prompt-meta\">({breakdown})</span></span>"
         );
         o.push_str("<button type=\"button\" class=\"copy-btn prompt-copy-btn\" data-label=\"Copy agent prompt\" data-copy=\"");
         write_escaped(&mut o, prompt);
@@ -228,11 +243,11 @@ pub fn render_html(
         o.push_str("<section class=\"controls no-print\" aria-label=\"Filter issues\">\n");
         o.push_str("<div class=\"chip-row\" role=\"group\" aria-label=\"Filter by category\">");
         write_cat_chip(&mut o, "all", "All", total_issues, true);
-        if n_fix_now > 0 {
-            write_cat_chip(&mut o, "fix-now", "Fix Now", n_fix_now, false);
+        if n_auto > 0 {
+            write_cat_chip(&mut o, "auto", "Automatic Fixes", n_auto, false);
         }
-        if n_fix_soon > 0 {
-            write_cat_chip(&mut o, "fix-soon", "Fix Soon", n_fix_soon, false);
+        if n_operator > 0 {
+            write_cat_chip(&mut o, "operator", "Operator Action", n_operator, false);
         }
         if n_waiting > 0 {
             write_cat_chip(&mut o, "waiting", "Waiting on Others", n_waiting, false);
@@ -260,15 +275,15 @@ pub fn render_html(
 
         // Grouped sections
         let sections = [
-            (Category::FixNow, "fix-now", "Fix Now", "Remediation steps"),
-            (Category::FixSoon, "fix-soon", "Fix Soon", "Remediation steps"),
-            (Category::WaitingOnOthers, "waiting", "Waiting on Others", "What you can do"),
-            (Category::CheckManually, "check", "Check Manually", "What to verify"),
+            (Section::Automatic, "auto", "Automatic Fixes", "Local upgrades and config changes — no key distribution or migration", "Remediation steps"),
+            (Section::OperatorAction, "operator", "Requires Operator Action", "Key rotation, distribution, or data migration", "Remediation steps"),
+            (Section::WaitingOnOthers, "waiting", "Waiting on Others", "", "What you can do"),
+            (Section::CheckManually, "check", "Check Manually", "", "What to verify"),
         ];
         o.push_str("<main id=\"issues-root\">\n");
         let mut idx = 0usize;
-        for (cat, cat_slug, heading, fix_label) in sections {
-            let items: Vec<&Issue> = report.issues.iter().filter(|i| i.category == cat).collect();
+        for (sec, cat_slug, heading, subtitle, fix_label) in sections {
+            let items: Vec<&Issue> = report.issues.iter().filter(|i| i.section() == sec).collect();
             if items.is_empty() {
                 continue;
             }
@@ -276,14 +291,18 @@ pub fn render_html(
                 o,
                 "<section class=\"issue-group\" data-group-cat=\"{cat_slug}\">\n\
                  <div class=\"group-header\"><h2 class=\"group-title group-{cat_slug}\">{heading}</h2>\
-                 <span class=\"group-count\">{}</span></div>\n",
+                 <span class=\"group-count\">{}</span>",
                 items.len()
             );
+            if !subtitle.is_empty() {
+                let _ = write!(o, "<span class=\"group-sub\">{subtitle}</span>");
+            }
+            o.push_str("</div>\n");
             for item in items {
                 idx += 1;
                 let prompt = (item.category != Category::WaitingOnOthers)
                     .then(|| issue_prompt(item, assessment.profile, Some(opts.snapshot_id)));
-                write_issue_card(&mut o, idx, cat_slug, heading, fix_label, item, prompt.as_deref());
+                write_issue_card(&mut o, idx, cat_slug, fix_label, item, prompt.as_deref());
             }
             o.push_str("</section>\n");
         }
@@ -403,17 +422,26 @@ fn write_cat_chip(o: &mut String, slug: &str, label: &str, count: usize, active:
     );
 }
 
+fn category_label(c: Category) -> &'static str {
+    match c {
+        Category::FixNow => "Fix Now",
+        Category::FixSoon => "Fix Soon",
+        Category::WaitingOnOthers => "Waiting on Others",
+        Category::CheckManually => "Check Manually",
+    }
+}
+
 fn write_issue_card(
     o: &mut String,
     index: usize,
     cat_slug: &str,
-    cat_label: &str,
     fix_label: &str,
     item: &Issue,
     prompt: Option<&str>,
 ) {
     let sev_slug = severity_slug(item.severity);
     let sev_text = severity_word(item.severity).to_uppercase();
+    let cat_label = category_label(item.category);
     let _ = write!(
         o,
         "<article class=\"issue-card sev-{sev_slug}\" data-cat=\"{cat_slug}\" data-sev=\"{sev_slug}\">\n\
@@ -425,7 +453,15 @@ fn write_issue_card(
     if item.conditional {
         o.push_str("<span class=\"badge badge-cond\">IF IN USE</span>");
     }
-    let _ = write!(o, "<span class=\"badge badge-cat\">{cat_label}</span>\n</div>\n");
+    let _ = write!(o, "<span class=\"badge badge-cat\">{cat_label}</span>");
+    if item.is_actionable() {
+        let (rem_cls, rem_lbl) = match item.remediation {
+            Remediation::Automatic => ("badge-auto", "Automatic"),
+            Remediation::OperatorAction => ("badge-operator", "Operator Action"),
+        };
+        let _ = write!(o, "<span class=\"badge {rem_cls}\">{rem_lbl}</span>");
+    }
+    o.push_str("\n</div>\n");
     if !item.targets.is_empty() {
         o.push_str("<div class=\"target-tags\">");
         for t in &item.targets {
@@ -870,8 +906,8 @@ button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1p
 .kpi-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-muted); }
 .kpi-value { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; margin: 4px 0 2px; }
 .kpi-hint { font-size: 12px; color: var(--ink-muted); }
-.kpi-fix-now .kpi-value { color: var(--p0); }
-.kpi-fix-soon .kpi-value { color: var(--p1); }
+.kpi-auto .kpi-value { color: var(--p3); }
+.kpi-operator .kpi-value { color: var(--p0); }
 .kpi-waiting .kpi-value { color: var(--waiting); }
 .kpi-check .kpi-value { color: var(--p2); }
 .kpi-ok .kpi-value { color: var(--pass); }
@@ -908,12 +944,13 @@ button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1p
 }
 .search-input:focus { outline: 2px solid var(--p3); outline-offset: 1px; }
 .issue-group { margin-bottom: 24px; }
-.group-header { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+.group-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 12px; }
 .group-title { margin: 0; font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
-.group-fix-now { color: var(--p0); }
-.group-fix-soon { color: var(--p1); }
+.group-auto { color: var(--p3); }
+.group-operator { color: var(--p0); }
 .group-waiting { color: var(--waiting); }
 .group-check { color: var(--p2); }
+.group-sub { font-size: 13px; color: var(--ink-muted); }
 .group-count {
   font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
   background: var(--surface-subtle); border: 1px solid var(--border); color: var(--ink-muted);
@@ -944,6 +981,8 @@ button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1p
 .badge-p3 { color: var(--p3); background: var(--p3-bg); }
 .badge-cond { color: var(--ink-muted); background: var(--surface-subtle); border: 1px solid var(--border); }
 .badge-cat { color: var(--ink-muted); background: transparent; border: 1px solid var(--border); font-weight: 600; }
+.badge-auto { color: var(--p3); background: var(--p3-bg); }
+.badge-operator { color: var(--p1); background: var(--p1-bg); }
 .target-tags { display: flex; gap: 6px; flex-wrap: wrap; }
 .target-tag {
   font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
@@ -1356,6 +1395,8 @@ mod tests {
             },
         );
         assert!(html.contains("FAIL"));
+        assert!(html.contains("Automatic Fixes"));
+        assert!(html.contains("Requires Operator Action"));
         assert!(html.contains("Fix Now"));
         assert!(html.contains("Waiting on Others"));
         assert!(html.contains("Check #12"));
@@ -1366,6 +1407,7 @@ mod tests {
         assert!(html.contains("Run with sudo to inspect sshd -T."));
         assert!(html.contains("<code>KexAlgorithms mlkem768x25519-sha256</code>"));
         assert!(html.contains("copy-btn"));
+        assert!(html.contains("Copy agent prompt (automatic fixes)"));
         assert!(html.contains("Copy agent prompt (all fixes)"));
         assert!(html.contains("Copy agent prompt"));
         // 2 FixNow cards get per-issue prompts; WaitingOnOthers (known_hosts) does not.

@@ -20,9 +20,30 @@ pub enum Category {
     CheckManually,
 }
 
+/// Whether a remediation can be applied automatically (drop-in upgrade or
+/// local config change) or requires operator coordination (key generation,
+/// distribution, cert reissuance, re-encryption, or manual verification).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Remediation {
+    Automatic,
+    OperatorAction,
+}
+
+/// Display section for operator-facing reports. Actionable issues
+/// (`FixNow` / `FixSoon`) are segmented by [`Remediation`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Section {
+    Automatic,
+    OperatorAction,
+    WaitingOnOthers,
+    CheckManually,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Issue {
     pub category: Category,
+    pub remediation: Remediation,
     pub severity: Option<Tier>,
     /// Severity applies only if the material is in use somewhere.
     pub conditional: bool,
@@ -31,6 +52,25 @@ pub struct Issue {
     pub fix: Vec<String>,
     pub targets: Vec<String>,
     pub findings: Vec<H>,
+}
+
+impl Issue {
+    /// Whether this issue is directly actionable (`FixNow` or `FixSoon`).
+    pub fn is_actionable(&self) -> bool {
+        matches!(self.category, Category::FixNow | Category::FixSoon)
+    }
+
+    /// Top-level report section, matching `Report.issues` sort order.
+    pub fn section(&self) -> Section {
+        match self.category {
+            Category::FixNow | Category::FixSoon => match self.remediation {
+                Remediation::Automatic => Section::Automatic,
+                Remediation::OperatorAction => Section::OperatorAction,
+            },
+            Category::WaitingOnOthers => Section::WaitingOnOthers,
+            Category::CheckManually => Section::CheckManually,
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -320,6 +360,31 @@ fn join_weak(list: &[(String, Option<Tier>, usize)], counts: bool) -> String {
 
 fn has(fs: &[&Finding], rule: &str) -> bool {
     fs.iter().any(|f| f.rule == rule)
+}
+
+fn remediation(kind: &Kind, fs: &[&Finding], profile: Profile) -> Remediation {
+    match kind {
+        Kind::SshKex(_) | Kind::SshClient | Kind::TlsKex(_) => Remediation::Automatic,
+        Kind::WebConfig(_) => {
+            let has_cert = fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile));
+            if has_cert { Remediation::OperatorAction } else { Remediation::Automatic }
+        }
+        Kind::Tailscale => {
+            if has(fs, "KEX_X25519MLKEM768") { Remediation::OperatorAction } else { Remediation::Automatic }
+        }
+        Kind::SshHostKeys(_)
+        | Kind::SshUserKeyTypes(_)
+        | Kind::AuthorizedKeys(_)
+        | Kind::OwnKeys
+        | Kind::HostKeyFiles
+        | Kind::KnownHosts(_)
+        | Kind::TrustStore(_)
+        | Kind::Certificates
+        | Kind::TlsCert(_)
+        | Kind::UserCa(_)
+        | Kind::AgeKeys(_)
+        | Kind::WireGuard(_) => Remediation::OperatorAction,
+    }
 }
 
 fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) -> Issue {
@@ -649,11 +714,13 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
         _ if fs.iter().any(|f| blocks(f.verdict, profile)) => Category::FixSoon,
         _ => Category::CheckManually,
     };
+    let remediation = remediation(kind, fs, profile);
     let mut targets: Vec<String> = fs.iter().map(|f| f.target.clone()).collect();
     targets.sort();
     targets.dedup();
     Issue {
         category,
+        remediation,
         severity,
         conditional,
         title,
@@ -699,7 +766,10 @@ pub fn report(snapshot: &Snapshot, a: &Assessment) -> Report {
         .filter(|(_, fs)| fs.iter().any(|f| actionable(f, a.profile)))
         .map(|(k, fs)| issue(k, fs, a.profile, snapshot))
         .collect();
-    issues.sort_by(|x, y| (x.category, rank(x.severity), x.conditional, &x.title).cmp(&(y.category, rank(y.severity), y.conditional, &y.title)));
+    issues.sort_by(|x, y| {
+        (x.section(), x.category, rank(x.severity), x.conditional, &x.title)
+            .cmp(&(y.section(), y.category, rank(y.severity), y.conditional, &y.title))
+    });
 
     let mut unchecked: Vec<String> = a
         .coverage
@@ -729,15 +799,68 @@ pub fn batch_prompt(
     snapshot_id: Option<i64>,
     targets_label: Option<&str>,
 ) -> Option<String> {
-    let actionable: Vec<&Issue> = r
-        .issues
-        .iter()
-        .filter(|i| matches!(i.category, Category::FixNow | Category::FixSoon))
-        .collect();
+    let actionable: Vec<&Issue> = r.issues.iter().filter(|i| i.is_actionable()).collect();
     if actionable.is_empty() {
         return None;
     }
     Some(issues_prompt(&actionable, profile, snapshot_id, targets_label))
+}
+
+/// Format a deterministic remediation prompt covering only actionable
+/// automatic fixes (software upgrades and local config changes with no key
+/// distribution or data migration). Returns `None` when none exist.
+pub fn batch_auto_prompt(
+    r: &Report,
+    profile: Profile,
+    snapshot_id: Option<i64>,
+    targets_label: Option<&str>,
+) -> Option<String> {
+    let auto: Vec<&Issue> = r
+        .issues
+        .iter()
+        .filter(|i| i.is_actionable() && i.remediation == Remediation::Automatic)
+        .collect();
+    if auto.is_empty() {
+        return None;
+    }
+    Some(issues_prompt(&auto, profile, snapshot_id, targets_label))
+}
+
+fn write_prompt_issue(o: &mut String, idx: Option<usize>, item: &Issue) {
+    use std::fmt::Write as _;
+    let mut sev = severity_word(item.severity).to_uppercase();
+    if item.conditional {
+        sev.push_str(" IF IN USE");
+    }
+    let _ = writeln!(o);
+    match idx {
+        None => {
+            let _ = writeln!(o, "Issue: [{sev}] {}", item.title);
+            let mode = match item.remediation {
+                Remediation::Automatic => "Automatic fix (local upgrade/config change; no key distribution or migration)",
+                Remediation::OperatorAction => "Requires operator action (key rotation, distribution, or migration; confirm before mutating keys or locking out users)",
+            };
+            let _ = writeln!(o, "Remediation: {mode}");
+        }
+        Some(n) => {
+            let _ = writeln!(o, "{n}. [{sev}] {}", item.title);
+        }
+    }
+    if !item.targets.is_empty() {
+        let _ = writeln!(o, "Targets: {}", item.targets.join(", "));
+    }
+    if !item.details.is_empty() {
+        let _ = writeln!(o, "Observed:");
+        for d in &item.details {
+            let _ = writeln!(o, "- {d}");
+        }
+    }
+    if !item.fix.is_empty() {
+        let _ = writeln!(o, "Steps:");
+        for (n, f) in item.fix.iter().enumerate() {
+            let _ = writeln!(o, "{}. {f}", n + 1);
+        }
+    }
 }
 
 /// Format a deterministic remediation prompt for one or more selected issues.
@@ -752,46 +875,54 @@ pub fn issues_prompt(
     let prof = profile.as_str();
     let snap = snapshot_id.map(|id| format!(", snapshot #{id}")).unwrap_or_default();
     let scope = targets_label.filter(|s| !s.is_empty()).map(|s| format!(" on {s}")).unwrap_or_default();
+    let auto: Vec<&Issue> = issues.iter().copied().filter(|i| i.remediation == Remediation::Automatic).collect();
+    let op: Vec<&Issue> = issues.iter().copied().filter(|i| i.remediation == Remediation::OperatorAction).collect();
+
     if issues.len() == 1 {
         let _ = writeln!(o, "Remediate this post-quantum cryptography issue{scope} reported by `pqc` (profile: {prof}{snap}).");
-    } else {
+        write_prompt_issue(&mut o, None, issues[0]);
+    } else if !auto.is_empty() && !op.is_empty() {
         let _ = writeln!(
             o,
             "Remediate these {} post-quantum cryptography issues{scope} reported by `pqc` (profile: {prof}{snap}) in priority order.",
             issues.len()
         );
-    }
-
-    for (idx, item) in issues.iter().enumerate() {
-        let mut sev = severity_word(item.severity).to_uppercase();
-        if item.conditional {
-            sev.push_str(" IF IN USE");
+        let _ = writeln!(o, "\n## Automatic fixes (apply directly — local upgrades/config changes, no key distribution or migration)");
+        let mut n = 0;
+        for item in &auto {
+            n += 1;
+            write_prompt_issue(&mut o, Some(n), item);
         }
-        let _ = writeln!(o);
-        if issues.len() == 1 {
-            let _ = writeln!(o, "Issue: [{sev}] {}", item.title);
-        } else {
-            let _ = writeln!(o, "{}. [{sev}] {}", idx + 1, item.title);
+        let _ = writeln!(o, "\n## Requires operator action (confirm with the operator before rotating keys, updating authorized_keys, or re-encrypting files)");
+        for item in &op {
+            n += 1;
+            write_prompt_issue(&mut o, Some(n), item);
         }
-        if !item.targets.is_empty() {
-            let _ = writeln!(o, "Targets: {}", item.targets.join(", "));
+    } else if !auto.is_empty() {
+        let _ = writeln!(
+            o,
+            "Remediate these {} automatic post-quantum cryptography fixes{scope} reported by `pqc` (profile: {prof}{snap}) in priority order (local upgrades and config changes; no key distribution or migration).",
+            issues.len()
+        );
+        for (idx, item) in auto.iter().enumerate() {
+            write_prompt_issue(&mut o, Some(idx + 1), item);
         }
-        if !item.details.is_empty() {
-            let _ = writeln!(o, "Observed:");
-            for d in &item.details {
-                let _ = writeln!(o, "- {d}");
-            }
-        }
-        if !item.fix.is_empty() {
-            let _ = writeln!(o, "Steps:");
-            for (n, f) in item.fix.iter().enumerate() {
-                let _ = writeln!(o, "{}. {f}", n + 1);
-            }
+    } else {
+        let _ = writeln!(
+            o,
+            "Remediate these {} post-quantum cryptography issues{scope} reported by `pqc` (profile: {prof}{snap}) in priority order (all require operator coordination).",
+            issues.len()
+        );
+        for (idx, item) in op.iter().enumerate() {
+            write_prompt_issue(&mut o, Some(idx + 1), item);
         }
     }
 
     let _ = writeln!(o, "\nSafety rules:");
     let _ = writeln!(o, "- Validate configuration syntax (`sshd -t`, `nginx -t`, `apachectl configtest`, etc.) before reloading services, and keep an active admin session open when modifying SSH.");
+    if !op.is_empty() {
+        let _ = writeln!(o, "- Confirm with the operator before generating or rotating keys, editing `authorized_keys`, or re-encrypting files.");
+    }
     let _ = writeln!(o, "- Add and verify replacement keys or certificates before removing ALL weak entries (leaving any weak key keeps the trust set critical).");
     let _ = writeln!(o, "- Do not delete OS root CAs or wipe `known_hosts`.");
     let _ = writeln!(o, "\nVerification:");
@@ -887,16 +1018,23 @@ mod tests {
         assert!(single.contains("sudo pqc --profile IMMEDIATE_HYBRID"));
         assert!(single.contains("pqc diff --from 4 --to <NEW_SNAPSHOT_ID> --profile IMMEDIATE_HYBRID"));
 
-        // Batch prompt includes FixNow/FixSoon issues and excludes WaitingOnOthers (known_hosts).
+        // Batch prompt segments Automatic fixes before Operator Action fixes and excludes WaitingOnOthers (known_hosts).
         let batch = batch_prompt(&r, Profile::ImmediateHybrid, Some(4), Some("this machine")).expect("batch prompt");
         assert!(batch.contains("these 2 post-quantum cryptography issues on this machine"));
-        assert!(batch.contains("/x/authorized_keys"));
-        assert!(batch.contains("SSH server on this machine"));
+        assert!(batch.contains("## Automatic fixes"));
+        assert!(batch.contains("## Requires operator action"));
+        assert!(batch.find("SSH server on this machine").unwrap() < batch.find("/x/authorized_keys").unwrap());
         assert!(!batch.contains("/x/known_hosts"));
+
+        // Automatic-only batch prompt includes SSH KEX and excludes authorized_keys.
+        let auto = batch_auto_prompt(&r, Profile::ImmediateHybrid, Some(4), Some("this machine")).expect("auto prompt");
+        assert!(auto.contains("SSH server on this machine"));
+        assert!(!auto.contains("/x/authorized_keys"));
 
         // Passing report produces no batch prompt.
         let empty = Report { issues: vec![], unchecked: vec![], unreadable: 0, ok: 5 };
         assert!(batch_prompt(&empty, Profile::ImmediateHybrid, Some(1), None).is_none());
+        assert!(batch_auto_prompt(&empty, Profile::ImmediateHybrid, Some(1), None).is_none());
     }
 
     #[test]
@@ -946,5 +1084,86 @@ mod tests {
         let r_stopgap = report(&new, &evaluate(&new, p, Profile::StopgapNo256Ecc));
         assert_eq!(r_stopgap.issues.len(), 1);
         assert!(r_stopgap.issues[0].details[1].contains("256-bit ECC"));
+        assert_eq!(r_old.issues[0].remediation, Remediation::Automatic);
+        assert_eq!(r_strict.issues[0].remediation, Remediation::OperatorAction);
+        assert_eq!(r_stopgap.issues[0].remediation, Remediation::OperatorAction);
+    }
+
+    #[test]
+    fn segments_automatic_vs_operator_action_remediations() {
+        let p = Policy::embedded();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[
+                {"id":"this-machine","owner":"o","modes":["local"],"local":{"roots":["/x"]}},
+                {"id":"this-machine-ssh-22","owner":"o","modes":["active"],"endpoint":{"transport":"ssh","host":"127.0.0.1","port":22,"allowed_ips":["127.0.0.1"]}},
+                {"id":"edge-tls","owner":"o","modes":["active"],"endpoint":{"transport":"tls","host":"127.0.0.1","port":443,"allowed_ips":["127.0.0.1"]}}
+            ]}"#,
+        )
+        .unwrap();
+        let mut ev = Evidence::default();
+        // Automatic: SSH KEX, SSH client KEX, TLS KEX, nginx KEX-only web config, outdated Tailscale.
+        let ep_ssh = context("ssh-endpoint", &["127.0.0.1:22"]);
+        ev.observe("this-machine-ssh-22", &ep_ssh, "127.0.0.1:22", Role::SshKex, Facts::Offer {
+            row: "ssh-kexinit".into(), axis: Axis::Kex, offered: vec![], selected: Some("ssh-kex:curve25519-sha256".into()), outcome: Outcome::Advertised,
+        });
+        let sc = context("ssh-client", &["/x/ssh-G.txt"]);
+        ev.observe("this-machine", &sc, "/x/ssh-G.txt", Role::SshClientKex, Facts::Offer {
+            row: "ssh-G".into(), axis: Axis::Kex, offered: vec!["ssh-kex:curve25519-sha256".into()], selected: None, outcome: Outcome::Configured,
+        });
+        let ep_tls = context("tls-endpoint", &["127.0.0.1:443"]);
+        ev.observe("edge-tls", &ep_tls, "127.0.0.1:443", Role::TlsKex, Facts::Offer {
+            row: "tls-kex".into(), axis: Axis::Kex, offered: vec![], selected: Some("tls-group:29".into()), outcome: Outcome::Accepted,
+        });
+        let wc_kex = context("web", &["/etc/nginx/kex.conf"]);
+        ev.observe("this-machine", &wc_kex, "/etc/nginx/kex.conf:10", Role::TlsKex, Facts::Offer {
+            row: "nginx".into(), axis: Axis::Kex, offered: vec![], selected: Some("tls-group:29".into()), outcome: Outcome::Configured,
+        });
+        let ts = context("tailscale", &[]);
+        ev.observe("this-machine", &ts, "tailscale", Role::ManagedVpnKex, Facts::Offer {
+            row: "tailscale".into(), axis: Axis::Kex, offered: vec![], selected: Some("vpn-kex:wireguard".into()), outcome: Outcome::Configured,
+        });
+
+        // Operator action: own SSH key, authorized_keys, web config with weak cert, WireGuard, age key.
+        let own = context("file", &["/x/id_ed25519"]);
+        ev.observe("this-machine", &own, "/x/id_ed25519", Role::SshClientKey, Facts::Key {
+            algorithm: "ssh-key:ssh-ed25519".into(), bits: None, fingerprint: "own1".into(), binding: Binding::Accepted, set: None,
+        });
+        let ak = context("file", &["/x/authorized_keys"]);
+        ev.observe("this-machine", &ak, "/x/authorized_keys:1", Role::SshUserAuth, Facts::Key {
+            algorithm: "ssh-key:ssh-ed25519".into(), bits: None, fingerprint: "ak1".into(), binding: Binding::Accepted, set: Some(ak.clone()),
+        });
+        let wc_cert = context("web", &["/etc/nginx/cert.conf"]);
+        ev.observe("this-machine", &wc_cert, "/etc/nginx/cert.conf:5", Role::TlsKex, Facts::Offer {
+            row: "nginx".into(), axis: Axis::Kex, offered: vec![], selected: Some("tls-group:29".into()), outcome: Outcome::Configured,
+        });
+        ev.observe("this-machine", &wc_cert, "/etc/nginx/cert.conf:6", Role::TlsLeaf, Facts::Key {
+            algorithm: "x509-ec:1.2.840.10045.3.1.7".into(), bits: None, fingerprint: "leaf1".into(), binding: Binding::Configured, set: None,
+        });
+        let wg = context("wireguard-peer", &["/etc/wireguard/wg0.conf:4"]);
+        ev.observe("this-machine", &wg, "/etc/wireguard/wg0.conf:4", Role::VpnKex, Facts::Offer {
+            row: "wireguard".into(), axis: Axis::Kex, offered: vec![], selected: Some("vpn-kex:wireguard".into()), outcome: Outcome::Configured,
+        });
+        let age = context("file", &["/x/keys.txt"]);
+        ev.observe("this-machine", &age, "/x/keys.txt:2", Role::FileEncryptionKey, Facts::Key {
+            algorithm: "age:x25519".into(), bits: None, fingerprint: "age1".into(), binding: Binding::Accepted, set: None,
+        });
+
+        let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets, ev);
+        let r = report(&snap, &evaluate(&snap, p, Profile::ImmediateHybrid));
+
+        let auto_titles: Vec<&str> = r.issues.iter().filter(|i| i.section() == Section::Automatic).map(|i| i.title.as_str()).collect();
+        let op_titles: Vec<&str> = r.issues.iter().filter(|i| i.section() == Section::OperatorAction).map(|i| i.title.as_str()).collect();
+        assert_eq!(auto_titles.len(), 5, "auto={auto_titles:#?}");
+        assert_eq!(op_titles.len(), 5, "op={op_titles:#?}");
+        assert!(auto_titles.iter().any(|t| t.contains("/etc/nginx/kex.conf")));
+        assert!(op_titles.iter().any(|t| t.contains("/etc/nginx/cert.conf")));
+        assert!(op_titles.iter().any(|t| t.contains("Your SSH keys")));
+        assert!(op_titles.iter().any(|t| t.contains("WireGuard")));
+        assert!(op_titles.iter().any(|t| t.contains("age identities")));
+
+        // Every Automatic issue must precede every OperatorAction issue in Report.issues.
+        let last_auto = r.issues.iter().rposition(|i| i.section() == Section::Automatic).unwrap();
+        let first_op = r.issues.iter().position(|i| i.section() == Section::OperatorAction).unwrap();
+        assert!(last_auto < first_op);
     }
 }

@@ -130,9 +130,10 @@ Strict validation (`deny_unknown_fields`):
 ## Standard Audit & Remediation Workflow
 
 1. **Baseline:** Run `sudo pqc` (or `sudo pqc --html report.html`, or `pqc --db /path/to/pqc.db scan --inventory fleet.json --active`). Note `meta.snapshot_id` and `data.notes`.
-2. **Prioritize:** Work `FIX_NOW` (`P0_CRITICAL`, `P1_HIGH`) before `FIX_SOON` (`P2_MEDIUM`). Leave `WAITING_ON_OTHERS` intact unless the operator explicitly tracks an upstream migration or scoped expiring decision.
+2. **Prioritize & segment:** Issues carry both `category` (`FIX_NOW`, `FIX_SOON`, `WAITING_ON_OTHERS`, `CHECK_MANUALLY`) and `remediation` (`AUTOMATIC` for drop-in upgrades/local config changes with no key distribution or data migration, `OPERATOR_ACTION` for key generation/rotation, public-key/PSK distribution, cert reissuance, or data re-encryption). Apply `AUTOMATIC` fixes first; confirm with the operator before performing `OPERATOR_ACTION` changes. Leave `WAITING_ON_OTHERS` intact unless the operator explicitly tracks an upstream migration or scoped expiring decision.
 3. **Generate prompts or packets for handoff and structured fixes:**
    ```sh
+   pqc prompt --auto --snapshot 1 --profile IMMEDIATE_HYBRID
    pqc prompt [ISSUE_NUM ...] --snapshot 1 --profile IMMEDIATE_HYBRID
    pqc packet --snapshot 1 --profile IMMEDIATE_HYBRID --target this-machine --finding <KEY>
    ```

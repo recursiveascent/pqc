@@ -6,7 +6,7 @@
 use pqc_core::evidence::Snapshot;
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
-use pqc_core::report::{Category, HtmlOptions, Report, SinceLast, batch_prompt, issues_prompt, render_html, report, severity_word};
+use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, render_html, report, severity_word};
 use pqc_core::scope::{Inventory, ScopeError};
 use pqc_core::store::{DecisionInput, Store, StoreError};
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
@@ -33,7 +33,7 @@ const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [
 advanced: pqc [--db PATH] COMMAND
   check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict]
   report   [--snapshot N] [--profile PROFILE] [--strict] [--as-of UNIX_SECONDS] [--output FILE]
-  prompt   [ISSUE_NUM ...] [--snapshot N] [--profile PROFILE]
+  prompt   [ISSUE_NUM ...] [--auto] [--snapshot N] [--profile PROFILE]
   scan     --inventory FILE|@HASH [--target ID] [--active] [--profile PROFILE] [--request-id ID]
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
@@ -100,7 +100,7 @@ struct Args {
     flags: BTreeMap<String, String>,
 }
 
-const BOOL_FLAGS: &[&str] = &["--active", "--public", "--json", "--strict"];
+const BOOL_FLAGS: &[&str] = &["--active", "--auto", "--public", "--json", "--strict"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
@@ -589,7 +589,10 @@ fn report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 }
 
 fn prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--snapshot", "--profile"])?;
+    let a = Args::parse(raw, &["--snapshot", "--profile", "--auto"])?;
+    if a.has("--auto") && !a.pos.is_empty() {
+        return Err(invalid("INVALID_REQUEST", "--auto cannot be combined with explicit issue numbers"));
+    }
     let profile = match a.get("--profile") {
         Some(p) => parse_profile(p, "--profile")?,
         None => Profile::ImmediateHybrid,
@@ -608,7 +611,10 @@ fn prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let assessment = evaluate(&s.snapshot, policy, profile);
     let rep = report(&s.snapshot, &assessment);
     let labels = target_labels(&s.snapshot).join(", ");
-    let text = if a.pos.is_empty() {
+    let text = if a.has("--auto") {
+        batch_auto_prompt(&rep, profile, Some(id), Some(&labels))
+            .ok_or_else(|| invalid("NO_ACTIONABLE_ISSUES", "no automatic fixes to apply under this profile"))?
+    } else if a.pos.is_empty() {
         batch_prompt(&rep, profile, Some(id), Some(&labels))
             .ok_or_else(|| invalid("NO_ACTIONABLE_ISSUES", "no actionable issues to remediate under this profile"))?
     } else {
@@ -662,18 +668,22 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
     let _ = writeln!(o, "\n{}  (profile {})", bold(&format!("pqc: post-quantum check of {}", checked.join(", "))), profile.as_str());
 
     let sections = [
-        (Category::FixNow, "FIX NOW", "Fix"),
-        (Category::FixSoon, "FIX SOON", "Fix"),
-        (Category::WaitingOnOthers, "WAITING ON OTHERS", "What you can do"),
-        (Category::CheckManually, "CHECK", "What to do"),
+        (Section::Automatic, "AUTOMATIC FIXES", "local upgrades and config changes — no key distribution or migration", "Fix"),
+        (Section::OperatorAction, "REQUIRES OPERATOR ACTION", "key rotation, distribution, or data migration", "Fix"),
+        (Section::WaitingOnOthers, "WAITING ON OTHERS", "", "What you can do"),
+        (Section::CheckManually, "CHECK", "", "What to do"),
     ];
     let mut n = 0;
-    for (cat, heading, fix_label) in sections {
-        let items: Vec<_> = r.issues.iter().filter(|i| i.category == cat).collect();
+    for (sec, heading, subtitle, fix_label) in sections {
+        let items: Vec<_> = r.issues.iter().filter(|i| i.section() == sec).collect();
         if items.is_empty() {
             continue;
         }
-        let _ = writeln!(o, "\n{}", bold(&format!("{heading} ({})", items.len())));
+        if subtitle.is_empty() {
+            let _ = writeln!(o, "\n{}", bold(&format!("{heading} ({})", items.len())));
+        } else {
+            let _ = writeln!(o, "\n{} ({subtitle})", bold(&format!("{heading} ({})", items.len())));
+        }
         for i in items {
             n += 1;
             let mut sev = severity_word(i.severity).to_uppercase();
@@ -722,13 +732,15 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
             }
         );
     }
-    let count = |c| r.issues.iter().filter(|i| i.category == c).count();
+    let count = |s| r.issues.iter().filter(|i| i.section() == s).count();
     let result = match gate.status {
         GateStatus::Pass => "PASS".to_string(),
         GateStatus::Fail => red("FAIL"),
         GateStatus::Partial => "INCOMPLETE (some required checks could not run)".to_string(),
     };
-    let waiting = count(Category::WaitingOnOthers);
+    let auto_n = count(Section::Automatic);
+    let op_n = count(Section::OperatorAction);
+    let waiting = count(Section::WaitingOnOthers);
     let waiting_note = match (waiting, gate.strict) {
         (0, _) => String::new(),
         (_, true) => format!(", {waiting} waiting on others (counted: --strict)"),
@@ -736,20 +748,19 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
     };
     let _ = writeln!(
         o,
-        "\n{} {result}: {} to fix now, {} to fix soon{waiting_note}. {} item(s) already OK or acceptable for now.",
+        "\n{} {result}: {auto_n} automatic fix(es), {op_n} requiring operator action{waiting_note}. {} item(s) already OK or acceptable for now.",
         bold("Result:"),
-        count(Category::FixNow),
-        count(Category::FixSoon),
         r.ok,
     );
     let _ = writeln!(o, "Saved as check #{id}. JSON for scripts and agents: `pqc --json`.");
     let checked_label = checked.join(", ");
     if let Some(prompt) = batch_prompt(r, profile, Some(id), Some(&checked_label)) {
-        let _ = writeln!(
-            o,
-            "\n{} (copy for your coding agent; single issue: `pqc prompt <N>`)",
-            bold("AGENT PROMPT")
-        );
+        let hint = if auto_n > 0 && op_n > 0 {
+            "copy for your coding agent; automatic only: `pqc prompt --auto`, single issue: `pqc prompt <N>`"
+        } else {
+            "copy for your coding agent; single issue: `pqc prompt <N>`"
+        };
+        let _ = writeln!(o, "\n{} ({hint})", bold("AGENT PROMPT"));
         let _ = writeln!(o, "---");
         o.push_str(&prompt);
         let _ = writeln!(o, "---");
@@ -1088,9 +1099,32 @@ mod tests {
         let g_fail = disposition(&a_fail, &[], 1_796_250_000, false);
         let r_fail = report(&s_fail.snapshot, &a_fail);
         let out_fail = render(&r_fail, &g_fail, None, &[], Profile::ImmediateHybrid, &[], id_fail, 1_796_250_000);
+        assert!(out_fail.contains("REQUIRES OPERATOR ACTION (1)"));
+        assert!(out_fail.contains("0 automatic fix(es), 1 requiring operator action"));
         assert!(out_fail.contains("AGENT PROMPT"));
         assert!(out_fail.contains("pqc prompt <N>"));
         assert!(out_fail.contains("Remediate this post-quantum cryptography issue"));
+
+        // `prompt --auto` errors cleanly when only operator-action issues exist, and rejects combining with issue numbers.
+        let (_, res_auto_none) = run(&[
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "--auto".into(),
+            "--snapshot".into(),
+            id_fail.to_string(),
+        ]);
+        assert_eq!(res_auto_none.err().expect("no auto fixes").code, "NO_ACTIONABLE_ISSUES");
+        let (_, res_auto_both) = run(&[
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "--auto".into(),
+            "1".into(),
+            "--snapshot".into(),
+            id_fail.to_string(),
+        ]);
+        assert_eq!(res_auto_both.err().expect("invalid combo").code, "INVALID_REQUEST");
 
         let s_pass = store.snapshot(id_pass).unwrap();
         let a_pass = evaluate(&s_pass.snapshot, policy, Profile::ImmediateHybrid);
@@ -1098,6 +1132,90 @@ mod tests {
         let r_pass = report(&s_pass.snapshot, &a_pass);
         let out_pass = render(&r_pass, &g_pass, None, &[], Profile::ImmediateHybrid, &[], id_pass, 1_796_253_600);
         assert!(!out_pass.contains("AGENT PROMPT"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_auto_selects_only_automatic_fixes_and_render_segments_sections() {
+        let dir = temp_dir("prompt-auto");
+        let db = dir.join("pqc.db");
+        let mut store = Store::open(&db).unwrap();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"this-machine","owner":"ops","modes":["local"],"local":{"roots":["/x"],"tailscale":true,"tailscale_version":[1,104,7]}}]}"#,
+        )
+        .unwrap();
+        let policy = Policy::embedded();
+        let plan = scope::plan(&inv, None, false, &policy.hash).unwrap();
+        let mut ev = Evidence::default();
+        let ak = context("file", &["/x/authorized_keys"]);
+        ev.cover("this-machine", &ak, "/x/authorized_keys", Check::FileRead, true, true, Reason::Ok);
+        ev.observe(
+            "this-machine",
+            &ak,
+            "/x/authorized_keys:1",
+            Role::SshUserAuth,
+            Facts::Key {
+                algorithm: "ssh-key:ssh-ed25519".into(),
+                bits: None,
+                fingerprint: "fp-ed".into(),
+                binding: Binding::Accepted,
+                set: Some(ak.clone()),
+            },
+        );
+        let ts = context("tailscale", &[]);
+        ev.cover("this-machine", &ts, "tailscale", Check::Scope, true, true, Reason::Ok);
+        ev.observe(
+            "this-machine",
+            &ts,
+            "tailscale",
+            Role::ManagedVpnKex,
+            Facts::Offer {
+                row: "tailscale".into(),
+                axis: pqc_core::evidence::Axis::Kex,
+                offered: vec![],
+                selected: Some("vpn-kex:wireguard".into()),
+                outcome: pqc_core::evidence::Outcome::Configured,
+            },
+        );
+        let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), ev);
+        let a = evaluate(&snap, policy, Profile::ImmediateHybrid);
+        let req_hash = hash("pqc/request/v1", &("mixed", &inv));
+        let id = store.commit_scan("mixed", &req_hash, 1_796_250_000, &inv, &plan, &snap, &a).unwrap();
+
+        let s = store.snapshot(id).unwrap();
+        let a = evaluate(&s.snapshot, policy, Profile::ImmediateHybrid);
+        let g = disposition(&a, &[], 1_796_250_000, false);
+        let r = report(&s.snapshot, &a);
+        let rendered = render(&r, &g, None, &[], Profile::ImmediateHybrid, &[], id, 1_796_250_000);
+        assert!(rendered.contains("AUTOMATIC FIXES (1)"));
+        assert!(rendered.contains("REQUIRES OPERATOR ACTION (1)"));
+        assert!(rendered.contains("1 automatic fix(es), 1 requiring operator action"));
+        assert!(rendered.contains("pqc prompt --auto"));
+        assert!(rendered.find("Tailscale").unwrap() < rendered.find("/x/authorized_keys").unwrap());
+
+        let (_, res_auto) = run(&[
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "--auto".into(),
+            "--snapshot".into(),
+            id.to_string(),
+        ]);
+        let auto_txt = res_auto.expect("prompt --auto succeeds").text.unwrap();
+        assert!(auto_txt.contains("Tailscale"));
+        assert!(!auto_txt.contains("/x/authorized_keys"));
+
+        // Issue #1 is the automatic Tailscale fix, matching rendered numbering.
+        let (_, res_1) = run(&[
+            "--db".into(),
+            db.display().to_string(),
+            "prompt".into(),
+            "1".into(),
+            "--snapshot".into(),
+            id.to_string(),
+        ]);
+        assert!(res_1.expect("prompt 1 succeeds").text.unwrap().contains("Tailscale"));
 
         let _ = fs::remove_dir_all(&dir);
     }
