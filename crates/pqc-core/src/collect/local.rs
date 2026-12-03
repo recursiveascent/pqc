@@ -55,9 +55,21 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     for w in &spec.web {
         super::webconf::collect(target, w.server, &w.config, policy, c.ev);
     }
-    if spec.tailscale {
+    if spec.tailscale || spec.tailscale_version.is_some() {
         let ctx = context("tailscale", &[]);
-        let alg = c.policy.recognize("vpn-kex", "wireguard");
+        if let Some(version) = &spec.tailscale_version {
+            c.ev.observe(target, &ctx, "tailscale", Role::Software, Facts::Software {
+                product: "TAILSCALE".into(),
+                version: version.clone(),
+                provenance: "tailscale-status".into(),
+            });
+        }
+        let raw = if spec.tailscale_version.as_deref().is_some_and(tailscale_supports_pqc) {
+            "tailscale-mlkem768x25519"
+        } else {
+            "wireguard"
+        };
+        let alg = c.policy.recognize("vpn-kex", raw);
         c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
             row: "tailscale".into(),
             axis: Axis::Kex,
@@ -65,6 +77,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
             selected: Some(alg),
             outcome: Outcome::Configured,
         });
+        c.ev.cover(target, &ctx, "tailscale", Check::Scope, true, true, Reason::Ok);
     }
     let empty = spec.roots.is_empty()
         && spec.trust_stores.is_empty()
@@ -73,11 +86,21 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         && spec.ssh_g.is_none()
         && spec.wireguard.is_empty()
         && spec.web.is_empty()
-        && !spec.tailscale;
+        && !spec.tailscale
+        && spec.tailscale_version.is_none();
     if empty {
         let ctx = context("local-scope", &[target]);
         c.ev.cover(target, &ctx, target, Check::Scope, true, false, Reason::NothingToExamine);
     }
+}
+
+/// Tailscale 1.106.3 (2026-12-02) is the first stable release with
+/// ML-KEM-768 (Noise IKhfs) WireGuard handshakes; 1.106.0-1.106.2 were RCs.
+fn tailscale_supports_pqc(version: &[u32]) -> bool {
+    let major = version.first().copied().unwrap_or(0);
+    let minor = version.get(1).copied().unwrap_or(0);
+    let patch = version.get(2).copied().unwrap_or(0);
+    (major, minor, patch) >= (1, 106, 3)
 }
 
 /// Read a regular file of bounded size as text.
@@ -821,7 +844,51 @@ mod tests {
         assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
         assert!(r.contains(&("KEX_WIREGUARD_PSK".into(), Some(crate::Tier::P3), crate::Verdict::Stopgap)));
         let ts = a.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
-        assert!(ts.role.depends_on_others());
+        assert!(!ts.role.depends_on_others());
+    }
+
+    #[test]
+    fn tailscale_version_threshold_and_diff() {
+        let p = Policy::embedded();
+        let run = |ver: Option<Vec<u32>>| {
+            let mut ev = Evidence::default();
+            collect("t", &LocalSpec { tailscale: true, tailscale_version: ver, ..Default::default() }, p, &mut ev);
+            Snapshot::seal("s".into(), "p".into(), vec![], ev)
+        };
+
+        // 1.106.2 (RC) and unknown versions fail under IMMEDIATE_HYBRID.
+        for ver in [None, Some(vec![1, 104, 7]), Some(vec![1, 106, 2])] {
+            let snap = run(ver);
+            let a = evaluate(&snap, p, Profile::ImmediateHybrid);
+            let f = a.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+            assert_eq!((f.rule.as_str(), f.severity, f.verdict), ("KEX_X25519", Some(crate::Tier::P0), crate::Verdict::Fail));
+        }
+
+        // 1.106.3+ passes IMMEDIATE_HYBRID, is TRANSITIONAL under CNSA_2_0_STRICT, and FAILS STOPGAP_NO_256_ECC.
+        for ver in [vec![1, 106, 3], vec![1, 108, 0], vec![2, 0, 0]] {
+            let snap = run(Some(ver.clone()));
+            assert!(snap.observations.iter().any(|o| matches!(
+                &o.facts,
+                Facts::Software { product, version, .. } if product == "TAILSCALE" && version == &ver
+            )));
+            let imm = evaluate(&snap, p, Profile::ImmediateHybrid);
+            let f = imm.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+            assert_eq!((f.rule.as_str(), f.verdict), ("KEX_X25519MLKEM768", crate::Verdict::Pass));
+
+            let strict = evaluate(&snap, p, Profile::Cnsa20Strict);
+            let sf = strict.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+            assert_eq!((sf.rule.as_str(), sf.verdict), ("KEX_X25519MLKEM768", crate::Verdict::Transitional));
+
+            let stopgap = evaluate(&snap, p, Profile::StopgapNo256Ecc);
+            let gf = stopgap.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+            assert_eq!((gf.rule.as_str(), gf.verdict), ("KEX_X25519MLKEM768", crate::Verdict::Fail));
+        }
+
+        // Upgrading from 1.104.7 to 1.106.3 marks the old KEX_X25519 finding resolved, not unobserved.
+        let before = evaluate(&run(Some(vec![1, 104, 7])), p, Profile::ImmediateHybrid);
+        let after = evaluate(&run(Some(vec![1, 106, 3])), p, Profile::ImmediateHybrid);
+        let changes = crate::policy::diff(&before, &after);
+        assert!(changes.iter().any(|c| c.before.as_ref().is_some_and(|f| f.rule == "KEX_X25519") && c.change == crate::policy::Change::Resolved));
     }
 
     #[test]

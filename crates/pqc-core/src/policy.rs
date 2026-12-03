@@ -506,7 +506,7 @@ pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
     let covered: BTreeSet<(&str, &str)> = to
         .coverage
         .iter()
-        .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead))
+        .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead | Check::Scope))
         .map(|c| (c.target.as_str(), c.context.as_str()))
         .filter(|k| !gaps.contains(k))
         .collect();

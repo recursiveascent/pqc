@@ -96,6 +96,19 @@
     ],
     "rollback_warning": "Removing a trust anchor breaks validation for every service that chains to it. Inventory dependent services before removal."
   },
+  "tailscale-upgrade.v1": {
+    "preferred": {
+      "IMMEDIATE_HYBRID": ["vpn-kex:tailscale-mlkem768x25519"],
+      "CNSA_2_0_STRICT": [],
+      "STOPGAP_NO_256_ECC": []
+    },
+    "instructions": [
+      "Upgrade Tailscale on this machine to 1.106.3 or newer (`tailscale update`, or via the OS package manager or app store) to enable ML-KEM-768 (Noise IKhfs) WireGuard handshakes.",
+      "Upgrade all peers in the tailnet to 1.106.3 or newer because connections to older peers silently fall back to classical X25519.",
+      "Verify the running version with `tailscale version` and re-run the scoped assessment."
+    ],
+    "rollback_warning": "Upgrading Tailscale briefly interrupts active tailnet connections while the daemon restarts. Keep an out-of-band management path when upgrading remote hosts."
+  },
   "evidence-gathering.v1": {
     "preferred": {
       "IMMEDIATE_HYBRID": [],

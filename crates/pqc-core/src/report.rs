@@ -102,6 +102,7 @@ pub fn alg_name(id: &str) -> String {
         ("age", "mlkem768x25519") => "ML-KEM-768 + X25519 (age1pq1…)",
         ("vpn-kex", "wireguard") => "WireGuard X25519",
         ("vpn-kex", "wireguard-psk") => "WireGuard X25519 + pre-shared key",
+        ("vpn-kex", "tailscale-mlkem768x25519") => "Tailscale ML-KEM-768 + X25519 (Noise IKhfs)",
         _ => v,
     };
     s.to_string()
@@ -265,6 +266,16 @@ fn host_key_lines(fs: &[&Finding], snapshot: &Snapshot) -> Vec<String> {
 fn debian(snapshot: &Snapshot, target: &str) -> Option<u32> {
     snapshot.observations.iter().find_map(|o| match &o.facts {
         Facts::Software { product, version, .. } if o.target == target && product == "DEBIAN" => version.first().copied(),
+        _ => None,
+    })
+}
+
+/// Tailscale version reported for a target, if any.
+fn tailscale_version(snapshot: &Snapshot, target: &str) -> Option<String> {
+    snapshot.observations.iter().find_map(|o| match &o.facts {
+        Facts::Software { product, version, .. } if o.target == target && product == "TAILSCALE" && !version.is_empty() => {
+            Some(version.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+        }
         _ => None,
     })
 }
@@ -585,14 +596,42 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 "Or run Rosenpass alongside WireGuard to rotate pre-shared keys with ML-KEM.".into(),
             ],
         ),
-        Kind::Tailscale => (
-            "Tailscale traffic between your machines uses X25519 key exchange only".into(),
-            vec!["Tailscale's WireGuard data plane has no post-quantum key exchange or pre-shared key option.".into()],
-            vec![
-                "Nothing to configure yet; watch Tailscale's release notes.".into(),
-                "Meanwhile, don't rely on the tunnel alone for confidentiality: use SSH and TLS with post-quantum key exchange inside it (Tailscale Serve's HTTPS negotiates X25519MLKEM768).".into(),
-            ],
-        ),
+        Kind::Tailscale => {
+            let ver = fs.first().and_then(|f| tailscale_version(snapshot, &f.target));
+            if has(fs, "KEX_X25519MLKEM768") {
+                let running = match ver {
+                    Some(v) => format!("Running Tailscale {v}, which negotiates ML-KEM-768 + X25519 (Noise IKhfs) with peers on 1.106.3+."),
+                    None => "Tailscale negotiates ML-KEM-768 + X25519 (Noise IKhfs) with supported peers.".into(),
+                };
+                let why = match profile {
+                    Profile::Cnsa20Strict => "CNSA 2.0 strict requires standalone ML-KEM-1024; hybrid X25519 + ML-KEM-768 is transitional.",
+                    Profile::StopgapNo256Ecc => "This profile excludes 256-bit ECC, including X25519 in X25519 + ML-KEM-768.",
+                    Profile::ImmediateHybrid => "Hybrid X25519 + ML-KEM-768 does not meet this profile.",
+                };
+                (
+                    "Tailscale uses hybrid ML-KEM-768 + X25519, which does not meet this profile".into(),
+                    vec![running, why.into()],
+                    vec![
+                        "Tailscale currently offers ML-KEM-768 + X25519 only (not standalone ML-KEM-1024 or P-384).".into(),
+                        "Record a scoped, expiring risk decision if acceptable, or layer profile-compliant SSH/TLS inside the tunnel.".into(),
+                    ],
+                )
+            } else {
+                let detail = match ver {
+                    Some(v) => format!("Running Tailscale {v}; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer."),
+                    None => "Tailscale version was not observed; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer.".into(),
+                };
+                (
+                    "Tailscale traffic between your machines uses X25519 key exchange only".into(),
+                    vec![detail],
+                    vec![
+                        "Upgrade Tailscale on this machine to 1.106.3 or newer (`tailscale update`, or via your OS package manager or app store) to enable ML-KEM-768 (Noise IKhfs) WireGuard handshakes.".into(),
+                        "Upgrade all peers in your tailnet to 1.106.3 or newer — connections to older peers silently fall back to classical X25519.".into(),
+                        "Verify with `tailscale version`, then run `pqc` again. Until every peer is upgraded, continue using post-quantum SSH and TLS inside the tunnel (Tailscale Serve's HTTPS negotiates X25519MLKEM768).".into(),
+                    ],
+                )
+            }
+        }
     };
 
     let sevs: Vec<(Option<Tier>, bool)> = fs
@@ -858,5 +897,54 @@ mod tests {
         // Passing report produces no batch prompt.
         let empty = Report { issues: vec![], unchecked: vec![], unreadable: 0, ok: 5 };
         assert!(batch_prompt(&empty, Profile::ImmediateHybrid, Some(1), None).is_none());
+    }
+
+    #[test]
+    fn tailscale_remediation_by_version_and_profile() {
+        let p = Policy::embedded();
+        let make = |ver: Option<Vec<u32>>| {
+            let mut inv = Inventory::parse(
+                br#"{"v":1,"targets":[{"id":"this-machine","owner":"o","modes":["local"],"local":{"tailscale":true}}]}"#,
+            )
+            .unwrap();
+            inv.targets[0].local.as_mut().unwrap().tailscale_version = ver;
+            let plan = crate::scope::plan(&inv, None, false, &p.hash).unwrap();
+            let ev = crate::collect::run(&inv, &plan, p, &mut |_| {});
+            Snapshot::seal(inv.hash(), "p".into(), inv.targets, ev)
+        };
+
+        // Outdated version: FixNow, cites observed version and 1.106.3 upgrade.
+        let old = make(Some(vec![1, 104, 7]));
+        let r_old = report(&old, &evaluate(&old, p, Profile::ImmediateHybrid));
+        assert_eq!(r_old.issues.len(), 1);
+        assert_eq!(r_old.issues[0].category, Category::FixNow);
+        assert!(r_old.issues[0].details[0].contains("1.104.7"));
+        assert!(r_old.issues[0].fix.iter().any(|l| l.contains("1.106.3")));
+        assert!(r_old.issues[0].fix.iter().any(|l| l.contains("fall back to classical X25519")));
+        assert!(batch_prompt(&r_old, Profile::ImmediateHybrid, Some(1), None).is_some());
+
+        // Unknown version: FixNow, notes version not observed.
+        let unk = make(None);
+        let r_unk = report(&unk, &evaluate(&unk, p, Profile::ImmediateHybrid));
+        assert_eq!(r_unk.issues.len(), 1);
+        assert_eq!(r_unk.issues[0].category, Category::FixNow);
+        assert!(r_unk.issues[0].details[0].contains("version was not observed"));
+
+        // Upgraded 1.106.3: passes IMMEDIATE_HYBRID cleanly; explains hybrid restriction under stricter profiles.
+        let new = make(Some(vec![1, 106, 3]));
+        let r_imm = report(&new, &evaluate(&new, p, Profile::ImmediateHybrid));
+        assert!(r_imm.issues.is_empty());
+        assert_eq!(r_imm.ok, 1);
+
+        let r_strict = report(&new, &evaluate(&new, p, Profile::Cnsa20Strict));
+        assert_eq!(r_strict.issues.len(), 1);
+        assert_eq!(r_strict.issues[0].category, Category::FixSoon);
+        assert!(r_strict.issues[0].title.contains("hybrid ML-KEM-768 + X25519"));
+        assert!(r_strict.issues[0].details[0].contains("1.106.3"));
+        assert!(r_strict.issues[0].details[1].contains("ML-KEM-1024"));
+
+        let r_stopgap = report(&new, &evaluate(&new, p, Profile::StopgapNo256Ecc));
+        assert_eq!(r_stopgap.issues.len(), 1);
+        assert!(r_stopgap.issues[0].details[1].contains("256-bit ECC"));
     }
 }

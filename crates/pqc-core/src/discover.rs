@@ -105,10 +105,34 @@ fn effective_ssh(state: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-fn tailscale_running() -> bool {
-    ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
-        .iter()
-        .any(|bin| run(bin, &["status", "--peers=false"]).is_some())
+fn parse_tailscale_version(raw: &str) -> Option<Vec<u32>> {
+    let core = raw.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let parts: Vec<u32> = core.split('.').map(|s| s.parse().ok()).collect::<Option<_>>()?;
+    (2..=4).contains(&parts.len()).then_some(parts)
+}
+
+fn parse_tailscale_status_json(raw: &str) -> Option<(bool, Option<Vec<u32>>)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = v.as_object()?;
+    if obj.get("BackendState").and_then(|s| s.as_str()).is_some_and(|s| s != "Running") {
+        return Some((false, None));
+    }
+    let version = obj.get("Version").and_then(|s| s.as_str()).and_then(parse_tailscale_version);
+    Some((true, version))
+}
+
+fn tailscale_status() -> (bool, Option<Vec<u32>>) {
+    for bin in ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+        if let Some(out) = run(bin, &["status", "--peers=false", "--json"])
+            && let Some(res) = parse_tailscale_status_json(&out)
+        {
+            return res;
+        }
+        if run(bin, &["status", "--peers=false"]).is_some() {
+            return (true, None);
+        }
+    }
+    (false, None)
 }
 
 fn wireguard_configs() -> Vec<PathBuf> {
@@ -367,7 +391,7 @@ pub fn this_machine(state: &Path) -> Discovery {
     authorized_keys.dedup();
 
     let ssh_g = effective_ssh(state);
-    let tailscale = tailscale_running();
+    let (tailscale, tailscale_version) = tailscale_status();
     let wireguard = wireguard_configs();
     if !root {
         d.notes.push("Not running as root: only your own account was examined. Run `sudo pqc` to include every account's authorized_keys and sshd's effective configuration.".into());
@@ -390,6 +414,7 @@ pub fn this_machine(state: &Path) -> Discovery {
             ssh_g,
             wireguard,
             tailscale,
+            tailscale_version,
             web: crate::collect::webconf::discover()
                 .into_iter()
                 .map(|(server, config)| crate::scope::WebConfig { server, config })
@@ -565,5 +590,29 @@ mod tests {
         assert_eq!(listener_addr("127.0.0.1:3306", false, false), None);
         assert_eq!(listener_addr("fe80::1%lo0.631", true, true), None);
         assert!(!glob_match("*.conf", "README"));
+    }
+
+    #[test]
+    fn tailscale_status_and_version_parsing() {
+        assert_eq!(parse_tailscale_version("1.106.3-tcd47bbd27-g31ea84788"), Some(vec![1, 106, 3]));
+        assert_eq!(parse_tailscale_version("1.106.3"), Some(vec![1, 106, 3]));
+        assert_eq!(parse_tailscale_version("v1.104.7"), Some(vec![1, 104, 7]));
+        assert_eq!(parse_tailscale_version("1.106"), Some(vec![1, 106]));
+        assert_eq!(parse_tailscale_version("1"), None);
+        assert_eq!(parse_tailscale_version("unknown"), None);
+
+        assert_eq!(
+            parse_tailscale_status_json(r#"{"BackendState":"Running","Version":"1.106.3-tcd47bbd27-g31ea84788"}"#),
+            Some((true, Some(vec![1, 106, 3])))
+        );
+        assert_eq!(
+            parse_tailscale_status_json(r#"{"BackendState":"Stopped","Version":"1.106.3"}"#),
+            Some((false, None))
+        );
+        assert_eq!(
+            parse_tailscale_status_json(r#"{"BackendState":"Running"}"#),
+            Some((true, None))
+        );
+        assert_eq!(parse_tailscale_status_json("not json"), None);
     }
 }

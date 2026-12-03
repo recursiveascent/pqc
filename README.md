@@ -73,7 +73,7 @@ When you run `pqc` on a machine, it reads:
 - **OpenSSH server and client state:** `~/.ssh`, `/etc/ssh`, `authorized_keys`, `known_hosts`, host keys, trusted user CAs, `sshd -T` output (when run with root privileges), and `ssh -G` output.
 - **X.509 certificates and trust stores:** local certificates and the system CA bundle (`/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, or `/etc/ssl/ca-bundle.pem`).
 - **File encryption keys:** `age` and `sops` identities under `~/.config/sops/age`, `~/.config/age`, `~/Library/Application Support/sops/age`, and `SOPS_AGE_KEY_FILE`.
-- **VPN configuration:** WireGuard `.conf` files and running Tailscale status.
+- **VPN configuration:** WireGuard `.conf` files and running Tailscale status and version (checks for 1.106.3+ ML-KEM-768 Noise IKhfs support).
 - **Web server TLS configuration:** nginx, Caddy, HAProxy, and Apache config files and their includes.
 - **Local network listeners:** non-loopback TCP listeners on this machine that speak SSH or TLS (via `ss` or `netstat`).
 

@@ -75,6 +75,9 @@ pub struct LocalSpec {
     /// Tailscale is running on this machine.
     #[serde(default)]
     pub tailscale: bool,
+    /// Running Tailscale version (e.g. `[1, 106, 3]`), when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_version: Option<Vec<u32>>,
     /// Web server configurations whose TLS settings are read.
     #[serde(default)]
     pub web: Vec<WebConfig>,
@@ -207,6 +210,9 @@ impl Inventory {
                         return Err(err("INVALID_PATH", format!("{}: {}", t.id, p.display())));
                     }
                 }
+                if l.tailscale_version.as_ref().is_some_and(|v| v.is_empty() || v.len() > 4) {
+                    return Err(err("INVALID_TAILSCALE_VERSION", t.id.clone()));
+                }
             }
             if let Some(e) = &t.endpoint {
                 let host_ok = e.host.parse::<IpAddr>().is_ok() || valid_dns_name(&e.host);
@@ -294,5 +300,24 @@ mod tests {
         assert_eq!(plan(&i, Some("a"), true, &"h".into()).unwrap_err().code, "SCOPE_DENIED");
         assert!(plan(&i, Some("a"), false, &"h".into()).is_ok());
         assert_eq!(plan(&i, None, true, &"h".into()).unwrap_err().code, "SCOPE_DENIED");
+    }
+
+    #[test]
+    fn tailscale_version_is_optional_and_validated() {
+        let old = inv(r#"{"v":1,"targets":[{"id":"a","owner":"o","modes":["local"],"local":{"tailscale":true}}]}"#).unwrap();
+        assert_eq!(old.targets[0].local.as_ref().unwrap().tailscale_version, None);
+        let with_ver = inv(
+            r#"{"v":1,"targets":[{"id":"a","owner":"o","modes":["local"],"local":{"tailscale":true,"tailscale_version":[1,106,3]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_ver.targets[0].local.as_ref().unwrap().tailscale_version, Some(vec![1, 106, 3]));
+        let empty_ver = inv(
+            r#"{"v":1,"targets":[{"id":"a","owner":"o","modes":["local"],"local":{"tailscale":true,"tailscale_version":[]}}]}"#,
+        );
+        assert_eq!(empty_ver.unwrap_err().code, "INVALID_TAILSCALE_VERSION");
+        let long_ver = inv(
+            r#"{"v":1,"targets":[{"id":"a","owner":"o","modes":["local"],"local":{"tailscale":true,"tailscale_version":[1,2,3,4,5]}}]}"#,
+        );
+        assert_eq!(long_ver.unwrap_err().code, "INVALID_TAILSCALE_VERSION");
     }
 }

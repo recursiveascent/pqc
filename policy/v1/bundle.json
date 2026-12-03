@@ -33,6 +33,7 @@
     "age:mlkem768x25519": "KEX_X25519MLKEM768",
     "vpn-kex:wireguard": "KEX_X25519",
     "vpn-kex:wireguard-psk": "KEX_WIREGUARD_PSK",
+    "vpn-kex:tailscale-mlkem768x25519": "KEX_X25519MLKEM768",
     "ssh-kex:sntrup761x25519-sha512": "KEX_SNTRUP761X25519",
     "ssh-kex:sntrup761x25519-sha512@openssh.com": "KEX_SNTRUP761X25519",
     "ssh-kex:curve25519-sha256": "KEX_X25519",

@@ -69,7 +69,7 @@ On errors, `data` is `null` and `error` is `{"code":"...","retryable":false,"fie
 ## Schemas
 
 ### Inventory (`--inventory FILE`)
-Strict validation (`deny_unknown_fields`): `v` must be `1`; `id` matches `[a-z0-9][a-z0-9-]{0,62}`; paths must be absolute with no `..`; hosts must be exact lowercase DNS names or IPs (no wildcards/CIDRs); `active` targets require `endpoint` with non-empty `allowed_ips`, `local` targets require `local`. Optional `local` fields also include `ssh_g` (captured `ssh -G` output), `wireguard` (list of `.conf` paths), `tailscale` (boolean), and `web` (`[{"server": "nginx"|"caddy"|"haproxy"|"apache", "config": "/abs/path"}]`).
+Strict validation (`deny_unknown_fields`): `v` must be `1`; `id` matches `[a-z0-9][a-z0-9-]{0,62}`; paths must be absolute with no `..`; hosts must be exact lowercase DNS names or IPs (no wildcards/CIDRs); `active` targets require `endpoint` with non-empty `allowed_ips`, `local` targets require `local`. Optional `local` fields also include `ssh_g` (captured `ssh -G` output), `wireguard` (list of `.conf` paths), `tailscale` (boolean), `tailscale_version` (array of version integers such as `[1, 106, 3]`), and `web` (`[{"server": "nginx"|"caddy"|"haproxy"|"apache", "config": "/abs/path"}]`).
 
 ```json
 {

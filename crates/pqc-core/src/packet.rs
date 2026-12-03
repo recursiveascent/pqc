@@ -91,11 +91,11 @@ fn template_for(f: &Finding) -> &'static str {
         Role::TlsKex | Role::TlsVersion => "tls-kex-enforcement.v1",
         Role::TlsLeaf | Role::TlsChain => "tls-cert-rotation.v1",
         Role::X509Anchor | Role::X509Cert => "x509-trust-store.v1",
+        Role::ManagedVpnKex => "tailscale-upgrade.v1",
         Role::SshClientKey
         | Role::SshClientKex
         | Role::FileEncryptionKey
         | Role::VpnKex
-        | Role::ManagedVpnKex
         | Role::Software => "evidence-gathering.v1",
     }
 }
@@ -266,5 +266,25 @@ mod tests {
         assert_eq!(p.basis.observed_version, Some(vec![10, 2]));
         assert_eq!(p.goal.excluded, vec!["ssh-sig:ssh-ed25519"]);
         assert!(p.verify_argv.contains(&"--active".to_string()));
+    }
+
+    #[test]
+    fn tailscale_packet_uses_upgrade_template_and_observed_version() {
+        let policy = Policy::embedded();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"this-machine","owner":"o","modes":["local"],"local":{"tailscale":true,"tailscale_version":[1,104,7]}}]}"#,
+        )
+        .unwrap();
+        let plan = crate::scope::plan(&inv, None, false, &policy.hash).unwrap();
+        let ev = crate::collect::run(&inv, &plan, policy, &mut |_| {});
+        let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets.clone(), ev);
+        let a = evaluate(&snap, policy, Profile::ImmediateHybrid);
+        let f = a.findings.iter().find(|f| f.role == Role::ManagedVpnKex).unwrap();
+        let pkt = packet(f, &snap, &inv.targets[0], &inv.hash(), Profile::ImmediateHybrid, policy).unwrap();
+        assert_eq!(pkt.template, "tailscale-upgrade.v1");
+        assert_eq!(pkt.basis.observed_version, Some(vec![1, 104, 7]));
+        assert_eq!(pkt.basis.version_basis, "SELF_REPORTED");
+        assert_eq!(pkt.goal.preferred, vec!["vpn-kex:tailscale-mlkem768x25519"]);
+        assert_eq!(pkt.goal.excluded, vec!["vpn-kex:wireguard"]);
     }
 }

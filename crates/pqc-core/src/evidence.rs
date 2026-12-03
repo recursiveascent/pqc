@@ -40,7 +40,7 @@ impl Role {
     /// pinned in known_hosts, trust-store anchors). Fixing them starts with
     /// someone else, so they do not block the gate unless strict.
     pub fn depends_on_others(self) -> bool {
-        matches!(self, Role::SshKnownHost | Role::SshHostCa | Role::X509Anchor | Role::ManagedVpnKex)
+        matches!(self, Role::SshKnownHost | Role::SshHostCa | Role::X509Anchor)
     }
 }
 
