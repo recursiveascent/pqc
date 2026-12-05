@@ -6,7 +6,7 @@
 
 use crate::evidence::{Role, Snapshot};
 use crate::policy::{Assessment, Finding, Gate, GateStatus};
-use crate::report::{Category, Issue, Remediation, Report, Section, alg_name, batch_auto_prompt, batch_prompt, issue_prompt, severity_word};
+use crate::report::{Category, Domain, Issue, Remediation, Report, Section, alg_name, batch_auto_prompt, batch_prompt, issue_prompt, severity_word};
 use crate::scope::{Mode, Target, Transport};
 use crate::{Tier, Verdict};
 use std::fmt::Write as _;
@@ -271,6 +271,7 @@ pub fn render_html(
             );
         }
         o.push_str("</div>\n<input type=\"search\" id=\"issue-search\" class=\"search-input\" placeholder=\"Search hosts, paths, algorithms…\" aria-label=\"Search issues\">");
+        o.push_str("<button type=\"button\" class=\"btn btn-sm\" id=\"expand-toggle\" aria-expanded=\"false\">Expand all</button>");
         o.push_str("</div>\n</section>\n");
 
         // Grouped sections
@@ -422,6 +423,46 @@ fn write_cat_chip(o: &mut String, slug: &str, label: &str, count: usize, active:
     );
 }
 
+fn domain_meta(d: Domain) -> (&'static str, &'static str, &'static str) {
+    match d {
+        Domain::Ssh => (
+            "ssh",
+            "SSH",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M6 8.5L10.5 12L6 15.5\" stroke=\"#4ade80\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M12.5 15.5H18\" stroke=\"#4ade80\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>",
+        ),
+        Domain::Tls => (
+            "tls",
+            "HTTPS / TLS",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"5.5\" y=\"10.5\" width=\"13\" height=\"9\" rx=\"2.4\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"12\" cy=\"15\" r=\"1.3\" fill=\"#ffffff\"/></svg>",
+        ),
+        Domain::Web => (
+            "web",
+            "Web Server",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"4.5\" y=\"5.5\" width=\"15\" height=\"5\" rx=\"1.5\" stroke=\"#ffffff\" stroke-width=\"1.9\"/><rect x=\"4.5\" y=\"13.5\" width=\"15\" height=\"5\" rx=\"1.5\" stroke=\"#ffffff\" stroke-width=\"1.9\"/><circle cx=\"8\" cy=\"8\" r=\"1\" fill=\"#ffffff\"/><circle cx=\"8\" cy=\"16\" r=\"1\" fill=\"#ffffff\"/><path d=\"M12 8h4.5M12 16h4.5\" stroke=\"#ffffff\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>",
+        ),
+        Domain::Certificates => (
+            "certs",
+            "Certificates",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"9.5\" r=\"4.5\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M9.5 13.5L8.2 19.5L12 17.6L15.8 19.5L14.5 13.5\" stroke=\"#ffffff\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        ),
+        Domain::Tailscale => (
+            "tailscale",
+            "Tailscale",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"7\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"12\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"17\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"7\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"12\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"17\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"7\" cy=\"17\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"12\" cy=\"17\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"17\" cy=\"17\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/></svg>",
+        ),
+        Domain::WireGuard => (
+            "wireguard",
+            "WireGuard",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M12 4.5L18.5 7.2V12.2C18.5 16.1 15.7 18.9 12 20.2C8.3 18.9 5.5 16.1 5.5 12.2V7.2L12 4.5Z\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linejoin=\"round\"/><path d=\"M9 12.2C9 10.6 10.3 9.3 12 9.3C13.7 9.3 15 10.6 15 12.2\" stroke=\"#ffffff\" stroke-width=\"1.9\" stroke-linecap=\"round\"/><circle cx=\"12\" cy=\"14.2\" r=\"1.3\" fill=\"#ffffff\"/></svg>",
+        ),
+        Domain::Age => (
+            "age",
+            "age / sops",
+            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"12\" r=\"3.6\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M12.6 12H19.5M16.5 12V15M19 12V14.5\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        ),
+    }
+}
+
 fn category_label(c: Category) -> &'static str {
     match c {
         Category::FixNow => "Fix Now",
@@ -442,12 +483,23 @@ fn write_issue_card(
     let sev_slug = severity_slug(item.severity);
     let sev_text = severity_word(item.severity).to_uppercase();
     let cat_label = category_label(item.category);
+    let (dom_slug, dom_label, dom_svg) = domain_meta(item.domain);
     let _ = write!(
         o,
-        "<article class=\"issue-card sev-{sev_slug}\" data-cat=\"{cat_slug}\" data-sev=\"{sev_slug}\">\n\
-         <div class=\"issue-head\">\n\
-         <div class=\"issue-badges\">\n\
+        "<details class=\"issue-card sev-{sev_slug}\" data-cat=\"{cat_slug}\" data-sev=\"{sev_slug}\" data-domain=\"{dom_slug}\">\n\
+         <summary class=\"issue-summary\">\n\
+         <span class=\"domain-tile domain-{dom_slug}\" title=\"{dom_label}\" aria-hidden=\"true\">{dom_svg}</span>\n\
+         <div class=\"issue-main\">\n\
+         <div class=\"issue-top-row\">\n\
          <span class=\"issue-num\">#{index}</span>\n\
+         <h3 class=\"issue-title\">"
+    );
+    write_escaped(o, &item.title);
+    o.push_str("</h3>\n</div>\n<p class=\"issue-quint\">");
+    write_escaped(o, &item.summary);
+    let _ = write!(
+        o,
+        "</p>\n<div class=\"issue-badges\">\n\
          <span class=\"badge badge-{sev_slug}\">{sev_text}</span>"
     );
     if item.conditional {
@@ -461,19 +513,19 @@ fn write_issue_card(
         };
         let _ = write!(o, "<span class=\"badge {rem_cls}\">{rem_lbl}</span>");
     }
-    o.push_str("\n</div>\n");
-    if !item.targets.is_empty() {
-        o.push_str("<div class=\"target-tags\">");
-        for t in &item.targets {
-            o.push_str("<span class=\"target-tag\">");
-            write_escaped(o, t);
-            o.push_str("</span>");
-        }
-        o.push_str("</div>\n");
+    let _ = write!(o, "<span class=\"badge badge-domain\">{dom_label}</span>");
+    for t in &item.targets {
+        o.push_str("<span class=\"target-tag\">");
+        write_escaped(o, t);
+        o.push_str("</span>");
     }
-    o.push_str("</div>\n<h3 class=\"issue-title\">");
-    write_escaped(o, &item.title);
-    o.push_str("</h3>\n");
+    o.push_str("\n</div>\n</div>\n<div class=\"issue-right no-print\">");
+    if let Some(p) = prompt {
+        o.push_str("<button type=\"button\" class=\"copy-btn quick-copy-btn\" data-label=\"Copy prompt\" data-copy=\"");
+        write_escaped(o, p);
+        o.push_str("\">Copy prompt</button>");
+    }
+    o.push_str("<span class=\"issue-chevron\" aria-hidden=\"true\">&#x203A;</span></div>\n</summary>\n<div class=\"issue-body\">\n");
 
     if !item.details.is_empty() {
         o.push_str("<div class=\"issue-section\">\n<div class=\"section-label\">Observed</div>\n<ul class=\"detail-list\">\n");
@@ -508,7 +560,7 @@ fn write_issue_card(
         o.push_str("</pre>\n</details>\n</div>\n");
     }
 
-    o.push_str("</article>\n");
+    o.push_str("</div>\n</details>\n");
 }
 
 fn write_target_row(o: &mut String, t: &Target) {
@@ -839,6 +891,7 @@ code {
   transition: border-color 0.15s, background 0.15s;
 }
 .btn:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+.btn-sm { font-size: 12.5px; padding: 5px 10px; }
 .hero {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: 16px; padding: 24px 26px 20px; box-shadow: var(--shadow);
@@ -958,21 +1011,63 @@ button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1p
 .issue-card {
   background: var(--surface); border: 1px solid var(--border);
   border-left: 4px solid var(--border-strong); border-radius: var(--radius);
-  padding: 18px 20px; margin-bottom: 12px; box-shadow: var(--shadow);
+  margin-bottom: 10px; box-shadow: var(--shadow);
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
+.issue-card:hover { border-color: var(--border-strong); }
 .issue-card.sev-p0 { border-left-color: var(--p0); }
 .issue-card.sev-p1 { border-left-color: var(--p1); }
 .issue-card.sev-p2 { border-left-color: var(--p2); }
 .issue-card.sev-p3 { border-left-color: var(--p3); }
-.issue-head {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+.issue-summary {
+  display: flex; align-items: flex-start; gap: 14px;
+  padding: 14px 16px; cursor: pointer; list-style: none;
+  border-radius: var(--radius);
 }
+.issue-summary::-webkit-details-marker { display: none; }
+.issue-card[open] > .issue-summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.domain-tile {
+  width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  margin-top: 1px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 3px rgba(15, 23, 42, 0.2);
+}
+.domain-ssh { background: linear-gradient(160deg, #27303f, #131822); }
+.domain-tls { background: linear-gradient(160deg, #0d9488, #0f766e); }
+.domain-web { background: linear-gradient(160deg, #6366f1, #4338ca); }
+.domain-certs { background: linear-gradient(160deg, #ea580c, #c2410c); }
+.domain-tailscale { background: linear-gradient(160deg, #2563eb, #1d4ed8); }
+.domain-wireguard { background: linear-gradient(160deg, #dc2626, #991b1b); }
+.domain-age { background: linear-gradient(160deg, #7c3aed, #5b21b6); }
+.issue-main { flex: 1; min-width: 0; }
+.issue-top-row { display: flex; align-items: baseline; gap: 8px; }
+.issue-num { font-family: ui-monospace, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--ink-muted); flex-shrink: 0; }
+.issue-title { margin: 0; font-size: 15.5px; font-weight: 650; line-height: 1.32; color: var(--ink); }
+.issue-quint { margin: 3px 0 8px; font-size: 13.5px; color: var(--ink-muted); line-height: 1.4; }
 .issue-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.issue-num { font-family: ui-monospace, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.issue-right {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-top: 2px;
+}
+.quick-copy-btn { padding: 4px 9px; font-size: 12px; }
+.issue-chevron {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: 6px;
+  font-size: 18px; line-height: 1; color: var(--ink-muted);
+  transition: transform 0.16s ease, background 0.15s;
+}
+.issue-summary:hover .issue-chevron { background: var(--surface-subtle); color: var(--ink); }
+.issue-card[open] > .issue-summary .issue-chevron { transform: rotate(90deg); }
+.issue-body { padding: 14px 18px 16px 68px; }
+@media (max-width: 640px) {
+  .issue-summary { flex-wrap: wrap; }
+  .issue-body { padding: 12px 14px 14px; }
+}
 .badge {
-  font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
-  padding: 2px 8px; border-radius: 6px; text-transform: uppercase;
+  font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em;
+  padding: 2px 7px; border-radius: 6px; text-transform: uppercase;
 }
 .badge-sm { font-size: 10.5px; padding: 1px 6px; }
 .badge-p0 { color: var(--p0); background: var(--p0-bg); }
@@ -981,16 +1076,16 @@ button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1p
 .badge-p3 { color: var(--p3); background: var(--p3-bg); }
 .badge-cond { color: var(--ink-muted); background: var(--surface-subtle); border: 1px solid var(--border); }
 .badge-cat { color: var(--ink-muted); background: transparent; border: 1px solid var(--border); font-weight: 600; }
+.badge-domain { color: var(--ink-muted); background: var(--surface-subtle); font-weight: 600; }
 .badge-auto { color: var(--p3); background: var(--p3-bg); }
 .badge-operator { color: var(--p1); background: var(--p1-bg); }
-.target-tags { display: flex; gap: 6px; flex-wrap: wrap; }
 .target-tag {
-  font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
+  font-family: ui-monospace, Menlo, monospace; font-size: 11px;
   color: var(--ink-muted); background: var(--surface-subtle);
   padding: 2px 7px; border-radius: 5px;
 }
-.issue-title { margin: 0 0 12px; font-size: 16.5px; font-weight: 650; line-height: 1.35; }
 .issue-section { margin-top: 10px; }
+.issue-section:first-child { margin-top: 0; }
 .section-label {
   font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--ink-muted); margin-bottom: 6px;
@@ -1157,6 +1252,7 @@ const SCRIPT: &str = r#"(function () {
       g.hidden = !any;
     });
     if (noMatches) noMatches.hidden = visible > 0;
+    syncExpand();
   }
 
   function setCat(cat) {
@@ -1192,6 +1288,26 @@ const SCRIPT: &str = r#"(function () {
       applyFilters();
     });
   }
+  var expandBtn = document.getElementById("expand-toggle");
+  function syncExpand() {
+    if (!expandBtn) return;
+    var vis = cards.filter(function (c) { return !c.hidden; });
+    var allOpen = vis.length > 0 && vis.every(function (c) { return c.open; });
+    expandBtn.textContent = allOpen ? "Collapse all" : "Expand all";
+    expandBtn.setAttribute("aria-expanded", allOpen ? "true" : "false");
+  }
+  if (expandBtn) {
+    expandBtn.addEventListener("click", function () {
+      var vis = cards.filter(function (c) { return !c.hidden; });
+      var openNext = !vis.every(function (c) { return c.open; });
+      vis.forEach(function (c) { c.open = openNext; });
+      syncExpand();
+    });
+    cards.forEach(function (c) { c.addEventListener("toggle", syncExpand); });
+  }
+  window.addEventListener("beforeprint", function () {
+    cards.forEach(function (c) { if (!c.hidden) c.open = true; });
+  });
 
   function copyText(text, onDone) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1410,6 +1526,11 @@ mod tests {
         assert!(html.contains("Copy agent prompt (automatic fixes)"));
         assert!(html.contains("Copy agent prompt (all fixes)"));
         assert!(html.contains("Copy agent prompt"));
+        assert!(html.contains("<details class=\"issue-card"));
+        assert!(html.contains("domain-tile domain-ssh"));
+        assert!(html.contains("class=\"issue-quint\""));
+        assert!(html.contains("id=\"expand-toggle\""));
+        assert!(html.contains("quick-copy-btn"));
         // 2 FixNow cards get per-issue prompts; WaitingOnOthers (known_hosts) does not.
         assert_eq!(html.matches("<div class=\"issue-prompt").count(), 2);
         assert!(html.contains("pqc diff --from 12 --to &lt;NEW_SNAPSHOT_ID&gt; --profile IMMEDIATE_HYBRID"));

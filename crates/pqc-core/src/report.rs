@@ -40,14 +40,30 @@ pub enum Section {
     CheckManually,
 }
 
+/// Cryptographic domain for per-area iconography and quick visual scanning.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Domain {
+    Ssh,
+    Tls,
+    Web,
+    Certificates,
+    Tailscale,
+    WireGuard,
+    Age,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Issue {
     pub category: Category,
     pub remediation: Remediation,
+    pub domain: Domain,
     pub severity: Option<Tier>,
     /// Severity applies only if the material is in use somewhere.
     pub conditional: bool,
     pub title: String,
+    /// Concise one-line quintessence for collapsed report cards.
+    pub summary: String,
     pub details: Vec<String>,
     pub fix: Vec<String>,
     pub targets: Vec<String>,
@@ -254,7 +270,7 @@ fn actionable(f: &Finding, profile: Profile) -> bool {
 
 fn replacement(profile: Profile) -> &'static str {
     match profile {
-        Profile::ImmediateHybrid => "ECDSA P-384 or RSA 3072+ now, ML-DSA once your OpenSSH supports it",
+        Profile::ImmediateHybrid => "ssh-mldsa44-ed25519 (OpenSSH 10.6+), or ECDSA P-384 / RSA 3072+ as a stopgap",
         Profile::Cnsa20Strict => "ML-DSA-87",
         Profile::StopgapNo256Ecc => "ECDSA P-384 or RSA 3072+",
     }
@@ -262,8 +278,9 @@ fn replacement(profile: Profile) -> &'static str {
 
 fn keygen(profile: Profile) -> &'static str {
     match profile {
+        Profile::ImmediateHybrid => "`ssh-keygen -t mldsa44-ed25519 -f ~/.ssh/id_mldsa` (OpenSSH 10.6+), or stopgap `ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384` / `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`",
         Profile::Cnsa20Strict => "an ML-DSA-87 key, using an OpenSSH build that supports it (support not yet verified)",
-        _ => "`ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384` (or `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`)",
+        Profile::StopgapNo256Ecc => "`ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384` (or `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`)",
     }
 }
 
@@ -362,6 +379,26 @@ fn has(fs: &[&Finding], rule: &str) -> bool {
     fs.iter().any(|f| f.rule == rule)
 }
 
+fn domain_for(kind: &Kind) -> Domain {
+    match kind {
+        Kind::SshKex(_)
+        | Kind::SshHostKeys(_)
+        | Kind::SshUserKeyTypes(_)
+        | Kind::AuthorizedKeys(_)
+        | Kind::OwnKeys
+        | Kind::HostKeyFiles
+        | Kind::KnownHosts(_)
+        | Kind::SshClient
+        | Kind::UserCa(_) => Domain::Ssh,
+        Kind::TlsKex(_) | Kind::TlsCert(_) => Domain::Tls,
+        Kind::WebConfig(_) => Domain::Web,
+        Kind::TrustStore(_) | Kind::Certificates => Domain::Certificates,
+        Kind::Tailscale => Domain::Tailscale,
+        Kind::WireGuard(_) => Domain::WireGuard,
+        Kind::AgeKeys(_) => Domain::Age,
+    }
+}
+
 fn remediation(kind: &Kind, fs: &[&Finding], profile: Profile) -> Remediation {
     match kind {
         Kind::SshKex(_) | Kind::SshClient | Kind::TlsKex(_) => Remediation::Automatic,
@@ -390,7 +427,7 @@ fn remediation(kind: &Kind, fs: &[&Finding], profile: Profile) -> Remediation {
 fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) -> Issue {
     let weak = weak_list(fs, profile);
     let local = |label: &str| label == "this machine";
-    let (title, details, fix): (String, Vec<String>, Vec<String>) = match kind {
+    let (title, summary, details, fix): (String, String, Vec<String>, Vec<String>) = match kind {
         Kind::SshKex(label) => {
             let mlkem = has(fs, "KEX_X25519MLKEM768");
             let mut details = vec![format!("Accepts: {}", join_weak(&weak, false))];
@@ -404,6 +441,11 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             if has(fs, "PQ_SILENT_FALLBACK") {
                 details.push(format!("Post-quantum {} is offered, but any client can still negotiate the methods above.", pq.join(", ")));
             }
+            let summary = if has(fs, "PQ_SILENT_FALLBACK") {
+                format!("Offers {}, but still allows {} classical fallback method(s)", pq.join(", "), weak.len())
+            } else {
+                format!("No post-quantum KEX; accepts {} classical method(s)", weak.len())
+            };
             let mut fix = vec![];
             if !mlkem && profile == Profile::ImmediateHybrid {
                 let target = fs.first().map(|f| f.target.as_str()).unwrap_or_default();
@@ -420,30 +462,39 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             }
             fix.push(format!("Check the config with `sudo sshd -t`, then {}.", restart_sshd(local(label))));
             fix.push("Keep your current session open until a fresh login works. Clients older than OpenSSH 9.9 will no longer connect.".into());
-            (format!("SSH server on {label} allows key exchange that is not quantum-safe"), details, fix)
+            (format!("SSH server on {label} allows key exchange that is not quantum-safe"), summary, details, fix)
         }
-        Kind::SshHostKeys(label) => (
-            format!("SSH server on {label} proves its identity with weak host keys"),
-            std::iter::once(format!("Host key types: {}", join_weak(&weak, false))).chain(host_key_lines(fs, snapshot)).collect(),
-            vec![
-                format!("Remove the `HostKey` lines for those types from /etc/ssh/sshd_config. Keep only: {}.", replacement(profile)),
-                match profile {
-                    Profile::Cnsa20Strict => "Add an ML-DSA-87 host key with an OpenSSH build that supports it (support not yet verified).".into(),
-                    _ => "If you need one: `sudo ssh-keygen -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa384_key`, then add `HostKey /etc/ssh/ssh_host_ecdsa384_key`.".into(),
-                },
-                format!("Check with `sudo sshd -t`, then {}.", restart_sshd(local(label))),
-                "Tell users the new fingerprint (`ssh-keygen -lf <key>.pub`); their clients will ask them to confirm it.".into(),
-            ],
-        ),
-        Kind::SshUserKeyTypes(label) => (
-            format!("SSH server on {label} accepts weak user key types"),
-            vec![format!("PubkeyAcceptedAlgorithms includes: {}", join_weak(&weak, false))],
-            vec![
-                "First replace users' weak keys (see the authorized_keys items).".into(),
-                "Then set `PubkeyAcceptedAlgorithms rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` in /etc/ssh/sshd_config.".into(),
-                format!("Check with `sudo sshd -t`, then {}. Anyone still using an Ed25519 or P-256 key will be locked out.", restart_sshd(local(label))),
-            ],
-        ),
+        Kind::SshHostKeys(label) => {
+            let names: Vec<&str> = weak.iter().map(|(n, _, _)| n.as_str()).collect();
+            (
+                format!("SSH server on {label} proves its identity with weak host keys"),
+                format!("Advertises {} — rotate host keys and share the new fingerprint", names.join(", ")),
+                std::iter::once(format!("Host key types: {}", join_weak(&weak, false))).chain(host_key_lines(fs, snapshot)).collect(),
+                vec![
+                    format!("Remove the `HostKey` lines for those types from /etc/ssh/sshd_config. Keep only: {}.", replacement(profile)),
+                    match profile {
+                        Profile::ImmediateHybrid => "On OpenSSH 10.6+: `sudo ssh-keygen -t mldsa44-ed25519 -N '' -f /etc/ssh/ssh_host_mldsa_key` (note: experimental 10.4/10.5 `@openssh.com` keys must be regenerated). Stopgap: `sudo ssh-keygen -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa384_key`.".into(),
+                        Profile::Cnsa20Strict => "Add an ML-DSA-87 host key with an OpenSSH build that supports it (support not yet verified).".into(),
+                        Profile::StopgapNo256Ecc => "If you need one: `sudo ssh-keygen -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa384_key`, then add `HostKey /etc/ssh/ssh_host_ecdsa384_key`.".into(),
+                    },
+                    format!("Check with `sudo sshd -t`, then {}.", restart_sshd(local(label))),
+                    "Tell users the new fingerprint (`ssh-keygen -lf <key>.pub`); their clients will ask them to confirm it.".into(),
+                ],
+            )
+        }
+        Kind::SshUserKeyTypes(label) => {
+            let names: Vec<&str> = weak.iter().map(|(n, _, _)| n.as_str()).collect();
+            (
+                format!("SSH server on {label} accepts weak user key types"),
+                format!("PubkeyAcceptedAlgorithms still permits {}", names.join(", ")),
+                vec![format!("PubkeyAcceptedAlgorithms includes: {}", join_weak(&weak, false))],
+                vec![
+                    "First replace users' weak keys (see the authorized_keys items).".into(),
+                    "Then restrict `PubkeyAcceptedAlgorithms` in /etc/ssh/sshd_config (OpenSSH 10.6+: include `ssh-mldsa44-ed25519`; stopgap: `rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521`).".into(),
+                    format!("Check with `sudo sshd -t`, then {}. Anyone still using an Ed25519 or P-256 key will be locked out.", restart_sshd(local(label))),
+                ],
+            )
+        }
         Kind::AuthorizedKeys(file) => {
             let mut members: Vec<_> = fs.iter().filter(|f| actionable(f, profile) && f.algorithm.is_some()).collect();
             members.sort_by_key(|f| line_of(&f.locator).and_then(|n| n.parse::<u64>().ok()));
@@ -457,6 +508,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             }
             (
                 format!("{} lets in {} key(s) that are not quantum-safe", tilde(file), members.len()),
+                format!("{} weak key(s) — add replacement public keys and verify login before removing", members.len()),
                 details,
                 vec![
                     format!("Each key's owner creates a replacement: {}.", keygen(profile)),
@@ -472,6 +524,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             keys.dedup();
             (
                 "Your SSH keys are not quantum-safe; every server or service that accepts them is exposed".into(),
+                format!("{} weak key file(s) — rotate across servers, GitHub/GitLab, and deploy keys", keys.len()),
                 keys,
                 vec![
                     format!("Create a replacement: {}.", keygen(profile)),
@@ -487,6 +540,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             keys.dedup();
             (
                 "SSH host key files with weak algorithms exist on this machine".into(),
+                format!("{} weak host key file(s) on disk — run `sudo pqc` to check if sshd loads them", keys.len()),
                 keys,
                 vec!["They matter only if sshd uses them. Run `sudo pqc` so pqc can read sshd's effective configuration.".into()],
             )
@@ -495,6 +549,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             let n = fs.iter().filter(|f| f.rule == "WEAK_TRUST_SET").count();
             (
                 format!("{n} server(s) you connect to are pinned to weak host keys in {}", tilde(file)),
+                format!("{n} pinned host(s) wait on remote servers to rotate host keys first"),
                 vec![join_weak(&weak, true)],
                 vec![
                     "Nothing to change locally yet: those servers must first offer stronger host keys.".into(),
@@ -506,6 +561,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             let n = fs.iter().filter(|f| f.rule != "WEAK_TRUST_SET" && actionable(f, profile)).count();
             (
                 format!("{n} root certificate(s) in {file} use weak algorithms"),
+                format!("{n} OS-maintained root CA(s) — keep OS trust store updated; do not delete manually"),
                 vec![join_weak(&weak, true)],
                 vec![
                     "This store is maintained by your OS vendor or ca-certificates package; keep it updated.".into(),
@@ -520,8 +576,9 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             certs.dedup();
             (
                 "Certificates on disk use weak keys".into(),
+                format!("{} certificate file(s) on disk use weak keys — verify if any service loads them", certs.len()),
                 certs,
-                vec!["If a service uses one of these, reissue it with an ECDSA P-384 or RSA 3072+ key.".into()],
+                vec!["If a service uses one of these, reissue it with an ECDSA P-384 or RSA 3072+ key (or ML-DSA once your CA supports it).".into()],
             )
         }
         Kind::TlsKex(label) => {
@@ -533,37 +590,63 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             if has(fs, "HYBRID_PATH_INDETERMINATE") {
                 details.push("The post-quantum handshake timed out; a middlebox may be dropping large ClientHello messages.".into());
             }
+            let summary = if has(fs, "HYBRID_PATH_INDETERMINATE") {
+                "Post-quantum TLS handshake timed out — check for middleboxes dropping large ClientHello".into()
+            } else if has(fs, "PQ_SILENT_FALLBACK") {
+                format!("Negotiates hybrid ML-KEM, but still accepts {} classical fallback(s)", weak.len())
+            } else if has(fs, "TLS_LEGACY_VERSION") {
+                "Allows legacy TLS below 1.3 and classical key exchange".into()
+            } else {
+                format!("No hybrid ML-KEM negotiated; accepts {} classical group(s)", weak.len())
+            };
             let mut fix = vec![];
             let group = tls_group_target(profile);
             if !hybrid {
-                fix.push(format!("This server does not negotiate {group}: upgrade its TLS library (OpenSSL 3.5+ or equivalent)."));
+                fix.push(format!("This server does not negotiate {group}: upgrade its TLS library (OpenSSL 3.5.10+ LTS / 4.x, Go 1.24+, or rustls 0.23.27+)."));
             }
             fix.push(format!("Restrict key exchange to {group} (nginx: `ssl_ecdh_curve {group};`, Caddy: `curves {}`, HAProxy: `curves {group}`, Apache: `SSLOpenSSLConfCmd Groups {group}`).", group.to_ascii_lowercase()));
             if has(fs, "TLS_LEGACY_VERSION") {
                 fix.push("Allow only TLS 1.3 (nginx: `ssl_protocols TLSv1.3;`).".into());
             }
             fix.push("Clients without post-quantum support will fail to connect. Reload, then run pqc again.".into());
-            (format!("TLS on {label} allows connections that are not quantum-safe"), details, fix)
+            (format!("TLS on {label} allows connections that are not quantum-safe"), summary, details, fix)
         }
-        Kind::TlsCert(label) => (
-            format!("TLS certificate chain on {label} uses weak keys"),
-            fs.iter()
+        Kind::TlsCert(label) => {
+            let p256_ca = fs.iter().any(|f| f.role == Role::TlsChain && f.rule == "AUTH_ECDSA_P256" && actionable(f, profile));
+            let mut details: Vec<String> = fs
+                .iter()
                 .filter(|f| actionable(f, profile) && f.algorithm.is_some())
                 .map(|f| {
                     let what = if f.role == Role::TlsLeaf { "server certificate" } else { "issuing certificate" };
                     format!("{what}: {} ({})", finding_name(f), severity_word(f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity)))
                 })
-                .collect(),
-            match profile {
+                .collect();
+            if p256_ca {
+                details.push("Chrome 164 and Edge will distrust TLS chains with ECDSA P-256 CA/intermediate keys starting March 15, 2027.".into());
+            }
+            let summary = if p256_ca {
+                "Chain includes an ECDSA P-256 issuing CA — Chrome/Edge distrust begins March 15, 2027".into()
+            } else {
+                "Weak TLS certificate key — reissue with ECDSA P-384, RSA 3072+, or ML-DSA".into()
+            };
+            let fix = match profile {
                 Profile::Cnsa20Strict => vec![
                     "Reissue the certificate with an ML-DSA-87 key from a CA whose chain is also ML-DSA-87.".into(),
                 ],
-                _ => vec![
-                    "Reissue the certificate with an ECDSA P-384 or RSA 3072+ key (certbot: `--key-type ecdsa --elliptic-curve secp384r1`; Caddy: global `key_type p384`).".into(),
-                    "If the issuing certificate is weak, choose a CA chain with stronger keys. Move to ML-DSA certificates when your CA offers them.".into(),
-                ],
-            },
-        ),
+                _ => {
+                    let mut steps = vec![
+                        "Reissue the certificate with an ECDSA P-384 or RSA 3072+ key (Let's Encrypt Dec 2026 guidance; certbot: `--key-type ecdsa --elliptic-curve secp384r1`, Caddy: global `key_type p384`).".into(),
+                        "If the issuing certificate uses ECDSA P-256, switch to a P-384 or RSA-3072+ CA chain before Chrome/Edge's March 15, 2027 distrust date.".into(),
+                        "Prepare to move to ML-DSA / Merkle Tree Certificates as CAs roll them out (Let's Encrypt targets GA in Feb 2027).".into(),
+                    ];
+                    if !p256_ca {
+                        steps[1] = "If the issuing certificate is weak, choose a CA chain with P-384 or RSA-3072+ keys (Chrome/Edge distrust ECDSA P-256 CA keys starting March 15, 2027).".into();
+                    }
+                    steps
+                }
+            };
+            (format!("TLS certificate chain on {label} uses weak keys"), summary, details, fix)
+        }
         Kind::WebConfig(file) => {
             let mut lines: Vec<(u64, String)> = fs
                 .iter()
@@ -581,7 +664,16 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 .collect();
             lines.sort();
             lines.dedup();
+            let has_cert = fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile));
+            let p256_ca = fs.iter().any(|f| f.role == Role::TlsChain && f.rule == "AUTH_ECDSA_P256" && actionable(f, profile));
             let group = tls_group_target(profile);
+            let summary = if p256_ca {
+                format!("{} weak setting(s) including ECDSA P-256 CA chain (Chrome/Edge distrust Mar 15, 2027)", lines.len())
+            } else if has_cert {
+                format!("{} weak TLS and certificate key setting(s) in {}", lines.len(), tilde(file))
+            } else {
+                format!("{} weak TLS curve/protocol setting(s) — explicit curve lists can suppress OpenSSL 3.5+ PQ defaults", lines.len())
+            };
             let mut fix = vec![format!(
                 "Set key exchange to {group} only (nginx: `ssl_ecdh_curve {group};`, Caddy: `tls {{ curves {} }}`, HAProxy: `curves {group}`, Apache: `SSLOpenSSLConfCmd Groups {group}`).",
                 group.to_ascii_lowercase()
@@ -589,12 +681,13 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             if has(fs, "TLS_LEGACY_VERSION") {
                 fix.push("Allow only TLS 1.3 (nginx: `ssl_protocols TLSv1.3;`, Caddy: `protocols tls1.3`, HAProxy: `ssl-min-ver TLSv1.3`, Apache: `SSLProtocol TLSv1.3`).".into());
             }
-            if fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile)) {
-                fix.push("Replace weak certificate keys with ECDSA P-384 or RSA 3072+ (Caddy: global `key_type p384`; certbot: `--key-type ecdsa --elliptic-curve secp384r1`).".into());
+            if has_cert {
+                fix.push("Replace weak certificate keys with ECDSA P-384 or RSA 3072+ (Caddy: global `key_type p384`; certbot: `--key-type ecdsa --elliptic-curve secp384r1`). Avoid ECDSA P-256 CA chains before Chrome/Edge's March 15, 2027 distrust date.".into());
             }
             fix.push("Test the configuration (`nginx -t`, `caddy validate`, `haproxy -c -f`, `apachectl configtest`), reload, then run pqc again.".into());
             (
                 format!("TLS settings in {} allow connections that are not quantum-safe", tilde(file)),
+                summary,
                 lines.into_iter().map(|(_, l)| l).collect(),
                 fix,
             )
@@ -611,11 +704,21 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 .unwrap_or_default();
             let mlkem = order.iter().any(|a| a == "ssh-kex:mlkem768x25519-sha256");
             let first_weak = fs.iter().any(|f| f.rule != "SSH_CLIENT_CLASSICAL_FALLBACK" && blocks(f.verdict, profile) && f.severity.is_some());
+            let macos_crypto = cfg!(target_os = "macos") && std::path::Path::new("/etc/ssh/crypto.conf").exists();
             let names: Vec<String> = order.iter().take(6).map(|a| alg_name(a)).collect();
             let mut details = vec![format!("Offers, in order: {}{}", names.join(", "), if order.len() > 6 { ", …" } else { "" })];
-            if cfg!(target_os = "macos") && std::path::Path::new("/etc/ssh/crypto.conf").exists() {
+            if macos_crypto {
                 details.push("macOS's /etc/ssh/crypto.conf (`KexAlgorithms ^ecdh-sha2-nistp256`) moves P-256 to the front; your own ~/.ssh/config setting takes precedence over it.".into());
             }
+            let summary = if macos_crypto && first_weak {
+                "macOS /etc/ssh/crypto.conf puts P-256 ahead of mlkem768x25519-sha256 — override in ~/.ssh/config".into()
+            } else if !mlkem {
+                "OpenSSH client predates ML-KEM — upgrade to OpenSSH 9.9+".into()
+            } else if first_weak {
+                "Offers classical KEX ahead of mlkem768x25519-sha256 — override in ~/.ssh/config".into()
+            } else {
+                "Prefers ML-KEM, but still falls back to classical KEX for older servers".into()
+            };
             let mut fix = vec![];
             if mlkem {
                 fix.push("Add at the top of ~/.ssh/config: `Host *` followed by `  KexAlgorithms mlkem768x25519-sha256`".into());
@@ -630,15 +733,17 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             } else {
                 "Your SSH client falls back to key exchange that is not quantum-safe".to_string()
             };
-            (title, details, fix)
+            (title, summary, details, fix)
         }
         Kind::UserCa(file) => (
             format!("sshd trusts a user certificate authority with a weak key ({})", tilde(file)),
+            "Trusted user CA key uses a weak algorithm — rotate CA key and re-sign user certs".into(),
             vec![join_weak(&weak, false)],
             vec![
                 format!("Create a replacement CA key: {}.", match profile {
+                    Profile::ImmediateHybrid => "`ssh-keygen -t mldsa44-ed25519 -f user_ca_mldsa` (OpenSSH 10.6+), or stopgap `ssh-keygen -t ecdsa -b 384 -f user_ca_p384`",
                     Profile::Cnsa20Strict => "an ML-DSA-87 key, using an OpenSSH build that supports it",
-                    _ => "`ssh-keygen -t ecdsa -b 384 -f user_ca_p384`",
+                    Profile::StopgapNo256Ecc => "`ssh-keygen -t ecdsa -b 384 -f user_ca_p384`",
                 }),
                 format!("Re-sign user certificates with it; during the switch list both CA keys in {}.", tilde(file)),
                 "Then remove the old CA key and restart sshd. Certificates signed by it stop working.".into(),
@@ -646,15 +751,17 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
         ),
         Kind::AgeKeys(file) => (
             format!("age identities in {} are not quantum-safe; files encrypted to them can be recorded now and decrypted later", tilde(file)),
+            "Classical X25519 age identity — generate an age1pq1… key and re-encrypt secrets".into(),
             vec![join_weak(&weak, true)],
             vec![
-                "Create a post-quantum identity with age 1.3+: `age-keygen -pq -o keys-pq.txt` (its recipient starts with `age1pq1`).".into(),
-                "Re-encrypt to the new recipient. With sops: add it to .sops.yaml, run `sops updatekeys <file>` for each file, then remove the old recipient and run it again.".into(),
+                "Create a post-quantum identity with age 1.4+ / rage 0.13+ (`age-keygen -o keys-pq.txt` defaults to PQ; on age 1.3 use `age-keygen -pq -o keys-pq.txt` — recipient starts with `age1pq1` or `age1tagpq1`).".into(),
+                "Re-encrypt to the new recipient. With sops: ensure sops is upgraded past v3.11.0 (bundled with age 1.3.1+), add the `age1pq1…` recipient to .sops.yaml, run `sops updatekeys <file>` for each file, then remove the old recipient and run it again.".into(),
                 "Keep the old identity until nothing is encrypted to it. Copies already encrypted to it elsewhere (backups, git history) stay exposed.".into(),
             ],
         ),
         Kind::WireGuard(file) => (
             format!("WireGuard tunnel in {} uses X25519 key exchange only", tilde(file)),
+            "X25519-only WireGuard tunnel — add PresharedKey per peer or deploy Rosenpass".into(),
             vec!["WireGuard has no post-quantum key exchange; a pre-shared key mixed into each handshake is its quantum-resistant layer.".into()],
             vec![
                 "For each [Peer], generate a key with `wg genpsk` and set `PresharedKey` on both ends, delivering it out of band (not over the tunnel).".into(),
@@ -664,7 +771,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
         Kind::Tailscale => {
             let ver = fs.first().and_then(|f| tailscale_version(snapshot, &f.target));
             if has(fs, "KEX_X25519MLKEM768") {
-                let running = match ver {
+                let running = match &ver {
                     Some(v) => format!("Running Tailscale {v}, which negotiates ML-KEM-768 + X25519 (Noise IKhfs) with peers on 1.106.3+."),
                     None => "Tailscale negotiates ML-KEM-768 + X25519 (Noise IKhfs) with supported peers.".into(),
                 };
@@ -673,8 +780,13 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     Profile::StopgapNo256Ecc => "This profile excludes 256-bit ECC, including X25519 in X25519 + ML-KEM-768.",
                     Profile::ImmediateHybrid => "Hybrid X25519 + ML-KEM-768 does not meet this profile.",
                 };
+                let summary = match &ver {
+                    Some(v) => format!("Tailscale {v} uses hybrid ML-KEM-768 + X25519 — not accepted under {}", profile.as_str()),
+                    None => format!("Hybrid ML-KEM-768 + X25519 is not accepted under {}", profile.as_str()),
+                };
                 (
                     "Tailscale uses hybrid ML-KEM-768 + X25519, which does not meet this profile".into(),
+                    summary,
                     vec![running, why.into()],
                     vec![
                         "Tailscale currently offers ML-KEM-768 + X25519 only (not standalone ML-KEM-1024 or P-384).".into(),
@@ -682,16 +794,23 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     ],
                 )
             } else {
-                let detail = match ver {
-                    Some(v) => format!("Running Tailscale {v}; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer."),
-                    None => "Tailscale version was not observed; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer.".into(),
+                let (summary, detail) = match ver {
+                    Some(v) => (
+                        format!("Running Tailscale {v} — upgrade to 1.106.3+ for ML-KEM-768 (Noise IKhfs)"),
+                        format!("Running Tailscale {v}; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer."),
+                    ),
+                    None => (
+                        "Tailscale version unknown — upgrade to 1.106.3+ for ML-KEM-768 (Noise IKhfs)".into(),
+                        "Tailscale version was not observed; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or newer.".into(),
+                    ),
                 };
                 (
                     "Tailscale traffic between your machines uses X25519 key exchange only".into(),
+                    summary,
                     vec![detail],
                     vec![
                         "Upgrade Tailscale on this machine to 1.106.3 or newer (`tailscale update`, or via your OS package manager or app store) to enable ML-KEM-768 (Noise IKhfs) WireGuard handshakes.".into(),
-                        "Upgrade all peers in your tailnet to 1.106.3 or newer — connections to older peers silently fall back to classical X25519.".into(),
+                        "Upgrade all peers in your tailnet to 1.106.3 or newer — connections to older peers silently fall back to classical X25519 (Tailscale 1.106.4+ shows `hybrid-pq` per peer in `tailscale status --verbose`).".into(),
                         "Verify with `tailscale version`, then run `pqc` again. Until every peer is upgraded, continue using post-quantum SSH and TLS inside the tunnel (Tailscale Serve's HTTPS negotiates X25519MLKEM768).".into(),
                     ],
                 )
@@ -715,15 +834,18 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
         _ => Category::CheckManually,
     };
     let remediation = remediation(kind, fs, profile);
+    let domain = domain_for(kind);
     let mut targets: Vec<String> = fs.iter().map(|f| f.target.clone()).collect();
     targets.sort();
     targets.dedup();
     Issue {
         category,
         remediation,
+        domain,
         severity,
         conditional,
         title,
+        summary,
         details,
         fix,
         targets,
@@ -1165,5 +1287,46 @@ mod tests {
         let last_auto = r.issues.iter().rposition(|i| i.section() == Section::Automatic).unwrap();
         let first_op = r.issues.iter().position(|i| i.section() == Section::OperatorAction).unwrap();
         assert!(last_auto < first_op);
+
+        // Domain iconography and non-empty quintessence summaries are populated across all issues.
+        assert!(r.issues.iter().all(|i| !i.summary.is_empty()));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::Ssh));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::Tls));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::Web));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::Tailscale));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::WireGuard));
+        assert!(r.issues.iter().any(|i| i.domain == Domain::Age));
+
+        // Dec 2026 guidance: OpenSSH 10.6 mldsa44-ed25519 + age 1.4 / sops > 3.11.0.
+        let own_issue = r.issues.iter().find(|i| i.title.contains("Your SSH keys")).unwrap();
+        assert!(own_issue.fix.iter().any(|l| l.contains("mldsa44-ed25519")));
+        let age_issue = r.issues.iter().find(|i| i.domain == Domain::Age).unwrap();
+        assert!(age_issue.fix.iter().any(|l| l.contains("age 1.4+") && l.contains("age1tagpq1")));
+        assert!(age_issue.fix.iter().any(|l| l.contains("v3.11.0")));
+    }
+
+    #[test]
+    fn tls_chain_p256_highlights_march_2027_browser_distrust() {
+        let p = Policy::embedded();
+        let inv = Inventory::parse(
+            br#"{"v":1,"targets":[{"id":"edge","owner":"o","modes":["active"],"endpoint":{"transport":"tls","host":"example.org","port":443,"allowed_ips":["192.0.2.1"]}}]}"#,
+        )
+        .unwrap();
+        let mut ev = Evidence::default();
+        let ep = context("tls-endpoint", &["192.0.2.1:443"]);
+        ev.observe("edge", &ep, "192.0.2.1:443", Role::TlsChain, Facts::Key {
+            algorithm: "x509-ec:1.2.840.10045.3.1.7".into(),
+            bits: None,
+            fingerprint: "ca1".into(),
+            binding: Binding::Accepted,
+            set: Some(ep.clone()),
+        });
+        let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets, ev);
+        let r = report(&snap, &evaluate(&snap, p, Profile::ImmediateHybrid));
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].domain, Domain::Tls);
+        assert!(r.issues[0].summary.contains("March 15, 2027"));
+        assert!(r.issues[0].details.iter().any(|d| d.contains("Chrome 164")));
+        assert!(r.issues[0].fix.iter().any(|f| f.contains("Feb 2027")));
     }
 }

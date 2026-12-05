@@ -612,7 +612,9 @@ fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
         let lloc = format!("{loc}:{}", i + 1);
         let kind = if line.starts_with("AGE-PLUGIN-") {
             "plugin"
-        } else if line.starts_with("AGE-SECRET-KEY-PQ-1") || public.is_some_and(|p| p.starts_with("age1pq1")) {
+        } else if line.starts_with("AGE-SECRET-KEY-PQ-1")
+            || public.is_some_and(|p| p.starts_with("age1pq1") || p.starts_with("age1tagpq1"))
+        {
             "mlkem768x25519"
         } else if line.starts_with("AGE-SECRET-KEY-1") {
             "x25519"
@@ -799,7 +801,8 @@ mod tests {
         fs::write(
             d.join("keys.txt"),
             "# created: 2026-01-01\n# public key: age1gnx07htcter9wz26dkzkhjkqc0ajlcj4x002fp6depa65dkc99yqdk43hj\nAGE-SECRET-KEY-1QQQQSECRETMATERIALQQQQ\n\
-             # public key: age1pq1examplerecipient\nAGE-SECRET-KEY-PQ-1QQQQSECRETMATERIALQQQQ\n",
+             # public key: age1pq1examplerecipient\nAGE-SECRET-KEY-PQ-1QQQQSECRETMATERIALQQQQ\n\
+             # public key: age1tagpq1taggedrecipient\nAGE-SECRET-KEY-1TAGGEDSECRETMATERIAL\n",
         )
         .unwrap();
         let mut ev = Evidence::default();
@@ -809,6 +812,7 @@ mod tests {
         let r = rules(&a);
         assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
         assert!(r.contains(&("KEX_X25519MLKEM768".into(), Some(crate::Tier::P3), crate::Verdict::Pass)));
+        assert_eq!(a.findings.iter().filter(|f| f.rule == "KEX_X25519MLKEM768").count(), 2);
     }
 
     #[test]
