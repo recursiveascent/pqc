@@ -1,4 +1,4 @@
-//! Self-contained HTML report renderer.
+//! Self-contained HTML report: a numbered worklist for the operator.
 //!
 //! Pure function of snapshot, assessment, grouped operator report, gate, and
 //! display metadata: no clock, I/O, or external assets. All dynamic strings
@@ -6,7 +6,7 @@
 
 use crate::evidence::{Role, Snapshot};
 use crate::policy::{Assessment, Finding, Gate, GateStatus};
-use crate::report::{Category, Domain, Issue, Remediation, Report, Section, alg_name, batch_auto_prompt, batch_prompt, issue_prompt, severity_word};
+use crate::report::{Domain, Issue, Report, Section, alg_name, issue_prompt, issues_prompt, plural, severity_word, step_segments};
 use crate::scope::{Mode, Target, Transport};
 use crate::{Tier, Verdict};
 use std::fmt::Write as _;
@@ -31,6 +31,12 @@ pub struct HtmlOptions<'a> {
     pub since_last: Option<SinceLast>,
 }
 
+/// An issue with its number, which is also the argument to `pqc prompt`.
+type Numbered<'a> = (usize, &'a Issue);
+
+/// Evidence lines shown before the rest fold away.
+const FOUND_VISIBLE: usize = 6;
+
 /// Render a standalone HTML5 report for an operator assessment.
 pub fn render_html(
     snapshot: &Snapshot,
@@ -39,528 +45,363 @@ pub fn render_html(
     gate: &Gate,
     opts: &HtmlOptions<'_>,
 ) -> String {
-    let mut o = String::with_capacity(24 * 1024);
+    let mut o = String::with_capacity(64 * 1024);
 
-    let (status_class, status_label, status_sub) = match gate.status {
-        GateStatus::Pass => ("pass", "PASS", "No blocking post-quantum issues under this profile"),
-        GateStatus::Fail => ("fail", "FAIL", "Blocking post-quantum issues require remediation"),
-        GateStatus::Partial => ("partial", "INCOMPLETE", "Some required checks could not run"),
-    };
-
-    let heading_targets = if !opts.targets_label.is_empty() {
-        opts.targets_label.join(", ")
+    let targets: Vec<String> = if !opts.targets_label.is_empty() {
+        opts.targets_label.to_vec()
     } else if !snapshot.targets.is_empty() {
-        snapshot.targets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(", ")
+        snapshot.targets.iter().map(|t| t.id.clone()).collect()
     } else {
-        "this machine".to_string()
+        vec!["this machine".to_string()]
     };
+    let show_targets = opts.targets_label.len() > 1;
 
-    let count_sec = |s: Section| report.issues.iter().filter(|i| i.section() == s).count();
-    let n_auto = count_sec(Section::Automatic);
-    let n_operator = count_sec(Section::OperatorAction);
-    let n_waiting = count_sec(Section::WaitingOnOthers);
-    let n_check = count_sec(Section::CheckManually);
-    let total_issues = report.issues.len();
-    let blocking_count = gate.open.len() + gate.expired.len();
-    let readiness_total = report.ok + blocking_count;
-    let readiness_pct = if readiness_total == 0 {
-        if gate.status == GateStatus::Pass { 100 } else { 0 }
-    } else {
-        (report.ok * 100) / readiness_total
-    };
+    let (accepted, current): (Vec<Numbered>, Vec<Numbered>) =
+        report.issues.iter().enumerate().map(|(i, issue)| (i + 1, issue)).partition(|(_, issue)| issue.accepted(gate));
+    let in_section = |s: Section| -> Vec<Numbered> { current.iter().copied().filter(|(_, i)| i.section() == s).collect() };
+    let auto = in_section(Section::Automatic);
+    let operator = in_section(Section::OperatorAction);
+    let check = in_section(Section::CheckManually);
+    let waiting = in_section(Section::WaitingOnOthers);
+    let fix = auto.len() + operator.len();
 
-    let timestamp = format_utc(opts.captured_at);
-    let short_ev = short_hash(&assessment.evidence_hash);
-    let short_pol = short_hash(&assessment.policy_hash);
-    let all_prompt = batch_prompt(report, assessment.profile, Some(opts.snapshot_id), Some(&heading_targets));
-    let auto_prompt = batch_auto_prompt(report, assessment.profile, Some(opts.snapshot_id), Some(&heading_targets));
+    let (not_root, notes): (Vec<&String>, Vec<&String>) = opts.notes.iter().partition(|n| n.starts_with("Not running as root"));
 
     // Document head
     o.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    o.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    o.push_str("<title>pqc report — ");
-    write_escaped(&mut o, &heading_targets);
+    o.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>pqc report: ");
+    write_escaped(&mut o, &targets.join(", "));
     o.push_str("</title>\n<style>\n");
     o.push_str(STYLESHEET);
-    o.push_str("\n</style>\n</head>\n<body class=\"status-");
-    o.push_str(status_class);
-    o.push_str("\">\n<div class=\"page\">\n");
+    o.push_str("</style>\n</head>\n<body>\n");
+    o.push_str(SYMBOLS);
+    o.push_str("<div class=\"page\">\n<header>\n");
 
-    // Top bar
-    o.push_str("<header class=\"topbar\">\n<div class=\"brand\">");
-    o.push_str("<span class=\"brand-mark\">pqc</span>");
-    o.push_str("<span class=\"brand-sub\">Post-Quantum Readiness Report</span>");
-    o.push_str("</div>\n<div class=\"topbar-actions no-print\">");
-    if let Some(prompt) = &auto_prompt
-        && n_operator > 0
-    {
-        o.push_str("<button type=\"button\" class=\"btn btn-primary copy-btn\" data-label=\"Copy agent prompt (automatic fixes)\" data-copy=\"");
-        write_escaped(&mut o, prompt);
-        o.push_str("\">Copy agent prompt (automatic fixes)</button>");
-    }
-    if let Some(prompt) = &all_prompt {
-        let btn_cls = if auto_prompt.is_some() && n_operator > 0 { "btn copy-btn" } else { "btn btn-primary copy-btn" };
-        let _ = write!(o, "<button type=\"button\" class=\"{btn_cls}\" data-label=\"Copy agent prompt (all fixes)\" data-copy=\"");
-        write_escaped(&mut o, prompt);
-        o.push_str("\">Copy agent prompt (all fixes)</button>");
-    }
-    o.push_str("<button type=\"button\" class=\"btn\" id=\"theme-toggle\" aria-label=\"Toggle color theme\">Theme</button>");
-    o.push_str("<button type=\"button\" class=\"btn\" onclick=\"window.print()\">Print / PDF</button>");
-    o.push_str("</div>\n</header>\n");
+    // Verdict
+    let (class, word) = match gate.status {
+        GateStatus::Pass => ("pass", "PASS"),
+        GateStatus::Fail => ("fail", "FAIL"),
+        GateStatus::Partial => ("partial", "INCOMPLETE"),
+    };
+    let _ = write!(o, "<h1><span class=\"v-{class}\">{word}</span> ");
+    write_escaped(&mut o, &headline(report, gate, fix, &targets));
+    o.push_str("</h1>\n");
 
-    // Hero verdict card
-    let _ = write!(o, "<section class=\"hero hero-{status_class}\">\n<div class=\"hero-top\">\n<div>\n");
-    let _ = write!(
-        o,
-        "<div class=\"verdict-row\"><span class=\"verdict-pill pill-{status_class}\">{}<span>{status_label}</span></span>",
-        status_icon(gate.status)
-    );
-    let _ = write!(
-        o,
-        "<span class=\"profile-pill\">{}</span>",
-        assessment.profile.as_str()
-    );
+    // Counts
+    if !report.issues.is_empty() {
+        o.push_str("<div class=\"bar\"><p>");
+        let counts = [
+            ("sec-auto", &auto, "automatic"),
+            ("sec-operator", &operator, "operator action"),
+            ("sec-check", &check, "to check"),
+            ("sec-waiting", &waiting, "waiting on others"),
+            ("sec-accepted", &accepted, "accepted"),
+        ];
+        let links: Vec<String> = counts
+            .iter()
+            .filter(|(_, items, _)| !items.is_empty())
+            .map(|(id, items, label)| format!("<a href=\"#{id}\">{} {label}</a>", items.len()))
+            .collect();
+        o.push_str(&links.join(" · "));
+        o.push_str("</p><button type=\"button\" class=\"link js-only\" id=\"expand-toggle\">Expand all</button></div>\n");
+    } else if gate.status == GateStatus::Pass {
+        let _ = writeln!(o, "<div class=\"bar\"><p>{}</p></div>", plural(report.ok, "check OK", "checks OK"));
+    }
+
+    // Metadata
+    let _ = write!(o, "<p class=\"meta\">Check #{} · {} · {}", opts.snapshot_id, format_utc(opts.captured_at), assessment.profile.as_str());
     if gate.strict {
-        o.push_str("<span class=\"strict-pill\">STRICT</span>");
+        o.push_str(" · strict");
     }
-    o.push_str("</div>\n<h1 class=\"hero-title\">");
-    write_escaped(&mut o, &heading_targets);
-    o.push_str("</h1>\n<p class=\"hero-sub\">");
-    o.push_str(status_sub);
-    o.push_str("</p>\n</div>\n");
-
-    // Readiness ring/bar summary
-    let _ = writeln!(
-        o,
-        "<div class=\"readiness-box\" aria-label=\"Check readiness\">\
-         <div class=\"readiness-val\">{readiness_pct}%</div>\
-         <div class=\"readiness-lbl\">{} OK / {blocking_count} blocking</div>\
-         <div class=\"progress-track\"><div class=\"progress-fill fill-{status_class}\" style=\"width:{readiness_pct}%\"></div></div>\
-         </div>",
-        report.ok
-    );
-    o.push_str("</div>\n");
-
-    // Metadata strip
-    o.push_str("<div class=\"meta-strip\">");
-    let _ = write!(o, "<span class=\"meta-item\"><strong>Check #{}</strong></span>", opts.snapshot_id);
-    let _ = write!(o, "<span class=\"meta-item\">Captured <strong>{timestamp}</strong></span>");
-    let _ = write!(
-        o,
-        "<span class=\"meta-item\">Evidence <code title=\"{}\">{}</code></span>",
-        escape_html(&assessment.evidence_hash),
-        escape_html(short_ev)
-    );
-    let _ = write!(
-        o,
-        "<span class=\"meta-item\">Policy <code title=\"{}\">{}</code></span>",
-        escape_html(&assessment.policy_hash),
-        escape_html(short_pol)
-    );
     if !gate.accepted.is_empty() {
-        let _ = write!(
-            o,
-            "<span class=\"meta-item\">Accepted waivers: <strong>{}</strong></span>",
-            gate.accepted.len()
-        );
+        let _ = write!(o, " · {}", plural(gate.accepted.len(), "active waiver", "active waivers"));
     }
     if !gate.expired.is_empty() {
-        let _ = write!(
-            o,
-            "<span class=\"meta-item meta-warn\">Expired waivers: <strong>{}</strong></span>",
-            gate.expired.len()
-        );
+        let _ = write!(o, " · <span class=\"v-partial\">{}</span>", plural(gate.expired.len(), "expired waiver", "expired waivers"));
     }
-    o.push_str("</div>\n</section>\n");
-
-    // KPI strip
-    o.push_str("<section class=\"kpi-grid\" aria-label=\"Summary counts\">\n");
-    write_kpi(&mut o, "auto", "Automatic Fixes", n_auto, "No key distribution or migration", Some("auto"));
-    write_kpi(&mut o, "operator", "Operator Action", n_operator, "Key rotation or migration", Some("operator"));
-    let waiting_hint = if gate.strict { "Counted (--strict)" } else { "Not blocking gate" };
-    write_kpi(&mut o, "waiting", "Waiting on Others", n_waiting, waiting_hint, Some("waiting"));
-    write_kpi(&mut o, "check", "Check Manually", n_check, "Verify if in use", Some("check"));
-    write_kpi(&mut o, "ok", "OK / Acceptable", report.ok, "Passing checks", None);
-    o.push_str("</section>\n");
-
-    // Since-last-check delta banner
     if let Some(s) = &opts.since_last {
-        o.push_str("<section class=\"delta-banner\" aria-label=\"Changes since previous check\">\n");
-        let _ = write!(
-            o,
-            "<span class=\"delta-title\">Since check #{} ({})</span><div class=\"delta-pills\">",
-            s.snapshot_id,
-            format_utc(s.captured_at)
-        );
-        let _ = write!(o, "<span class=\"delta-pill delta-fixed\">{} fixed</span>", s.fixed);
-        let _ = write!(o, "<span class=\"delta-pill delta-new\">{} new</span>", s.new);
-        if s.unobserved > 0 {
-            let _ = write!(
-                o,
-                "<span class=\"delta-pill delta-unobs\">{} no longer observed</span>",
-                s.unobserved
-            );
+        let changes: Vec<String> = [(s.fixed, "fixed"), (s.new, "new"), (s.unobserved, "no longer observed")]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        if !changes.is_empty() {
+            let _ = write!(o, " · Since check #{}: {}", s.snapshot_id, changes.join(", "));
         }
-        o.push_str("</div>\n</section>\n");
     }
+    o.push_str("</p>\n");
 
-    // Batch agent remediation prompt preview
-    if let Some(prompt) = &all_prompt {
-        let fix_count = n_auto + n_operator;
-        o.push_str("<details class=\"prompt-panel no-print\">\n<summary class=\"prompt-summary\">\n");
-        let breakdown = if n_auto > 0 && n_operator > 0 {
-            format!("{n_auto} automatic, {n_operator} operator action")
-        } else if n_auto > 0 {
-            format!("{n_auto} automatic fix{}", if n_auto == 1 { "" } else { "es" })
-        } else {
-            format!("{fix_count} operator-action fix{}", if fix_count == 1 { "" } else { "es" })
-        };
-        let _ = write!(
-            o,
-            "<span>Agent remediation prompt <span class=\"prompt-meta\">({breakdown})</span></span>"
-        );
-        o.push_str("<button type=\"button\" class=\"copy-btn prompt-copy-btn\" data-label=\"Copy agent prompt\" data-copy=\"");
-        write_escaped(&mut o, prompt);
-        o.push_str("\">Copy agent prompt</button>\n</summary>\n<pre class=\"prompt-pre\">");
-        write_escaped(&mut o, prompt);
-        o.push_str("</pre>\n</details>\n");
+    // Coverage, which qualifies the verdict
+    let mut missed: Vec<String> = vec![];
+    if !not_root.is_empty() {
+        missed.push("not run as root".into());
     }
-
-    // Main issues section
-    if report.issues.is_empty() {
-        o.push_str("<section class=\"empty-pass\">\n<div class=\"empty-pass-icon\">");
-        o.push_str(status_icon(GateStatus::Pass));
-        o.push_str("</div>\n<h2>No problems found under this profile.</h2>\n");
-        let _ = writeln!(
-            o,
-            "<p>{} item(s) checked and confirmed OK or acceptable under <code>{}</code>.</p>",
-            report.ok,
-            assessment.profile.as_str()
-        );
-        o.push_str("</section>\n");
-    } else {
-        // Filter bar
-        o.push_str("<section class=\"controls no-print\" aria-label=\"Filter issues\">\n");
-        o.push_str("<div class=\"chip-row\" role=\"group\" aria-label=\"Filter by category\">");
-        write_cat_chip(&mut o, "all", "All", total_issues, true);
-        if n_auto > 0 {
-            write_cat_chip(&mut o, "auto", "Automatic Fixes", n_auto, false);
-        }
-        if n_operator > 0 {
-            write_cat_chip(&mut o, "operator", "Operator Action", n_operator, false);
-        }
-        if n_waiting > 0 {
-            write_cat_chip(&mut o, "waiting", "Waiting on Others", n_waiting, false);
-        }
-        if n_check > 0 {
-            write_cat_chip(&mut o, "check", "Check Manually", n_check, false);
-        }
-        o.push_str("</div>\n<div class=\"controls-right\">");
-        o.push_str("<div class=\"chip-row\" role=\"group\" aria-label=\"Filter by severity\">");
-        for (val, lbl, active) in [
-            ("all", "Any severity", true),
-            ("p0", "Critical", false),
-            ("p1", "High", false),
-            ("p2", "Medium", false),
-            ("p3", "Info", false),
-        ] {
-            let cls = if active { "chip sev-chip active" } else { "chip sev-chip" };
-            let _ = write!(
-                o,
-                "<button type=\"button\" class=\"{cls}\" data-sev=\"{val}\">{lbl}</button>"
-            );
-        }
-        o.push_str("</div>\n<input type=\"search\" id=\"issue-search\" class=\"search-input\" placeholder=\"Search hosts, paths, algorithms…\" aria-label=\"Search issues\">");
-        o.push_str("<button type=\"button\" class=\"btn btn-sm\" id=\"expand-toggle\" aria-expanded=\"false\">Expand all</button>");
-        o.push_str("</div>\n</section>\n");
-
-        // Grouped sections
-        let sections = [
-            (Section::Automatic, "auto", "Automatic Fixes", "Local upgrades and config changes — no key distribution or migration", "Remediation steps"),
-            (Section::OperatorAction, "operator", "Requires Operator Action", "Key rotation, distribution, or data migration", "Remediation steps"),
-            (Section::WaitingOnOthers, "waiting", "Waiting on Others", "", "What you can do"),
-            (Section::CheckManually, "check", "Check Manually", "", "What to verify"),
-        ];
-        o.push_str("<main id=\"issues-root\">\n");
-        let mut idx = 0usize;
-        for (sec, cat_slug, heading, subtitle, fix_label) in sections {
-            let items: Vec<&Issue> = report.issues.iter().filter(|i| i.section() == sec).collect();
-            if items.is_empty() {
-                continue;
-            }
-            let _ = write!(
-                o,
-                "<section class=\"issue-group\" data-group-cat=\"{cat_slug}\">\n\
-                 <div class=\"group-header\"><h2 class=\"group-title group-{cat_slug}\">{heading}</h2>\
-                 <span class=\"group-count\">{}</span>",
-                items.len()
-            );
-            if !subtitle.is_empty() {
-                let _ = write!(o, "<span class=\"group-sub\">{subtitle}</span>");
-            }
-            o.push_str("</div>\n");
-            for item in items {
-                idx += 1;
-                let prompt = (item.category != Category::WaitingOnOthers)
-                    .then(|| issue_prompt(item, assessment.profile, Some(opts.snapshot_id)));
-                write_issue_card(&mut o, idx, cat_slug, fix_label, item, prompt.as_deref());
-            }
-            o.push_str("</section>\n");
-        }
-        o.push_str("<div id=\"no-matches\" class=\"empty-filter\" hidden>No issues match the current filter.</div>\n");
-        o.push_str("</main>\n");
+    if report.unreadable > 0 {
+        missed.push(format!("{} unreadable", plural(report.unreadable, "private file", "private files")));
     }
-
-    // Coverage gaps & notes
-    if !report.unchecked.is_empty() || report.unreadable > 0 || !opts.notes.is_empty() {
-        o.push_str("<section class=\"callout-panel\" aria-label=\"Coverage and notes\">\n");
-        if !report.unchecked.is_empty() || report.unreadable > 0 {
-            o.push_str("<div class=\"callout-block\">\n<h3>Could Not Check</h3>\n<ul class=\"callout-list\">\n");
-            for u in &report.unchecked {
-                o.push_str("<li>");
-                write_escaped(&mut o, u);
-                o.push_str("</li>\n");
-            }
-            if report.unreadable > 0 {
-                let _ = write!(
-                    o,
-                    "<li>{} private file(s) were unreadable without root (run ",
-                    report.unreadable
-                );
-                write_rich_text(&mut o, "`sudo pqc`");
-                o.push_str(")</li>\n");
-            }
-            o.push_str("</ul>\n</div>\n");
+    let root_helps = !missed.is_empty();
+    if !report.unchecked.is_empty() {
+        missed.push(format!("<a href=\"#sec-could-not-check\">{} could not run</a>", plural(report.unchecked.len(), "check", "checks")));
+    }
+    if !missed.is_empty() {
+        let _ = write!(o, "<p class=\"meta\">Partial view: {}.", missed.join("; "));
+        if root_helps {
+            o.push_str(" Run <code>sudo pqc</code>");
         }
-        if !opts.notes.is_empty() {
-            o.push_str("<div class=\"callout-block\">\n<h3>Notes</h3>\n<ul class=\"callout-list\">\n");
-            for note in opts.notes {
-                o.push_str("<li>");
-                write_rich_text(&mut o, note);
-                o.push_str("</li>\n");
-            }
-            o.push_str("</ul>\n</div>\n");
+        o.push_str("</p>\n");
+    }
+    o.push_str("</header>\n<main>\n");
+
+    // Issues to fix
+    let write_row = |o: &mut String, (n, item): Numbered, with_prompt: bool| {
+        let prompt = with_prompt.then(|| issue_prompt(item, assessment.profile, Some(opts.snapshot_id)));
+        write_issue(o, n, item, prompt.as_deref(), with_prompt && fix == 1, show_targets);
+    };
+    for (slug, heading, note, items) in [
+        ("auto", "Automatic fixes", "Config changes and upgrades. No keys to distribute.", &auto),
+        ("operator", "Operator action", "Key, certificate or data changes to coordinate.", &operator),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let _ = write!(o, "<section class=\"group\" id=\"sec-{slug}\">\n<div class=\"head\">");
+        write_heading(&mut o, heading, items.len(), note);
+        let _ = write!(o, "<button type=\"button\" class=\"btn copy\" data-from=\"prompt-{slug}\">Copy agent prompt</button></div>\n<pre id=\"prompt-{slug}\" class=\"no-print\" hidden>");
+        let issues: Vec<&Issue> = items.iter().map(|(_, i)| *i).collect();
+        write_escaped(&mut o, &issues_prompt(&issues, assessment.profile, Some(opts.snapshot_id), Some(&targets.join(", "))));
+        o.push_str("</pre>\n");
+        for &item in items {
+            write_row(&mut o, item, true);
         }
         o.push_str("</section>\n");
     }
-
-    // Collapsible technical appendix
-    o.push_str("<details class=\"appendix\">\n<summary class=\"appendix-summary\">");
-    let _ = write!(
-        o,
-        "<span>Technical Appendix</span><span class=\"appendix-meta\">{} target(s) · {} finding(s)</span>",
-        snapshot.targets.len(),
-        assessment.findings.len()
-    );
-    o.push_str("</summary>\n<div class=\"appendix-body\">\n");
-
-    // Target inventory table
-    o.push_str("<h3>Target Inventory</h3>\n<div class=\"table-wrap\"><table>\n<thead><tr>");
-    o.push_str("<th>Target ID</th><th>Owner</th><th>Modes</th><th>Scope / Endpoint</th>");
-    o.push_str("</tr></thead>\n<tbody>\n");
-    for t in &snapshot.targets {
-        write_target_row(&mut o, t);
+    if fix > 0 {
+        o.push_str("<p class=\"meta\">When finished, re-run the pqc command that made this report.</p>\n");
     }
-    o.push_str("</tbody>\n</table></div>\n");
 
-    // Raw findings table
-    o.push_str("<h3>Raw Findings</h3>\n");
-    if assessment.findings.is_empty() {
-        o.push_str("<p class=\"muted\">No findings recorded.</p>\n");
-    } else {
-        o.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
-        o.push_str("<th>Severity</th><th>Verdict</th><th>Rule</th><th>Role</th><th>Algorithm</th><th>Target</th><th>Locator</th><th>Key</th>");
-        o.push_str("</tr></thead>\n<tbody>\n");
-        for f in &assessment.findings {
-            write_finding_row(&mut o, f);
+    // Everything else
+    if !check.is_empty() {
+        o.push_str("<section class=\"group quiet\" id=\"sec-check\">\n<div class=\"head\">");
+        write_heading(&mut o, "Check manually", check.len(), "May not be in use.");
+        o.push_str("</div>\n");
+        for &item in &check {
+            write_row(&mut o, item, false);
         }
-        o.push_str("</tbody>\n</table></div>\n");
+        o.push_str("</section>\n");
     }
-    o.push_str("</div>\n</details>\n");
+    for (id, heading, note, items, open) in [
+        ("sec-waiting", "Waiting on others", "Nothing to change yet.", &waiting, gate.strict),
+        ("sec-accepted", "Accepted risks", "", &accepted, false),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        open_fold(&mut o, id, heading, Some(items.len()), note, open);
+        for &item in items {
+            write_row(&mut o, item, false);
+        }
+        o.push_str("</details>\n");
+    }
+    if !report.unchecked.is_empty() || !notes.is_empty() {
+        let heading = if report.unchecked.is_empty() { "Notes" } else { "Could not check" };
+        open_fold(&mut o, "sec-could-not-check", heading, None, "", gate.status == GateStatus::Partial);
+        o.push_str("<ul class=\"plain\">\n");
+        for u in &report.unchecked {
+            o.push_str("<li>");
+            write_escaped(&mut o, u);
+            o.push_str("</li>\n");
+        }
+        for note in notes {
+            o.push_str("<li>");
+            write_rich_text(&mut o, note);
+            o.push_str("</li>\n");
+        }
+        o.push_str("</ul>\n</details>\n");
+    }
+    write_appendix(&mut o, snapshot, assessment);
+    o.push_str("</main>\n");
 
     // Footer
-    o.push_str("<footer class=\"footer\">\n<span>Generated by <strong>pqc</strong> — self-contained offline report</span>\n");
-    let _ = writeln!(
-        o,
-        "<span>Profile <code>{}</code> · Snapshot #{}</span>",
-        assessment.profile.as_str(),
-        opts.snapshot_id
-    );
-    o.push_str("</footer>\n</div>\n<script>\n");
+    o.push_str("<footer class=\"no-print\"><span>Made by pqc</span>");
+    o.push_str("<button type=\"button\" class=\"link js-only\" id=\"theme-toggle\">Dark mode</button>");
+    o.push_str("<button type=\"button\" class=\"link js-only\" id=\"print\">Print</button></footer>\n");
+    o.push_str("<div class=\"vh\" role=\"status\" aria-live=\"polite\" id=\"copy-status\"></div>\n</div>\n<script>\n");
     o.push_str(SCRIPT);
-    o.push_str("\n</script>\n</body>\n</html>\n");
+    o.push_str("</script>\n</body>\n</html>\n");
     o
 }
 
-fn write_kpi(o: &mut String, slug: &str, label: &str, count: usize, hint: &str, filter_cat: Option<&str>) {
-    let dimmed = if count == 0 && filter_cat.is_some() { " kpi-zero" } else { "" };
-    if let Some(cat) = filter_cat {
-        let _ = writeln!(
-            o,
-            "<button type=\"button\" class=\"kpi kpi-{slug}{dimmed}\" data-kpi-cat=\"{cat}\">\
-             <span class=\"kpi-label\">{label}</span>\
-             <span class=\"kpi-value\">{count}</span>\
-             <span class=\"kpi-hint\">{hint}</span>\
-             </button>"
-        );
-    } else {
-        let _ = writeln!(
-            o,
-            "<div class=\"kpi kpi-{slug}\">\
-             <span class=\"kpi-label\">{label}</span>\
-             <span class=\"kpi-value\">{count}</span>\
-             <span class=\"kpi-hint\">{hint}</span>\
-             </div>"
-        );
+/// The sentence after the verdict word. Only a passing gate may say that
+/// there is nothing to fix.
+fn headline(report: &Report, gate: &Gate, fix: usize, targets: &[String]) -> String {
+    let on = match targets {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+        [] => "this machine".into(),
+    };
+    let to_fix = plural(fix, "issue to fix", "issues to fix");
+    match (gate.status, fix) {
+        (GateStatus::Partial, 0) => format!("Some checks could not run on {on}"),
+        (GateStatus::Partial, _) => format!("{to_fix} on {on}; some checks could not run"),
+        (GateStatus::Fail, 0) => {
+            let open = report.issues.iter().filter(|i| i.findings.iter().any(|f| gate.open.contains(f) || gate.expired.contains(f))).count();
+            format!("{} on {on}", plural(open, "open issue", "open issues"))
+        }
+        (GateStatus::Fail, _) => format!("{to_fix} on {on}"),
+        (GateStatus::Pass, 0) => format!("Nothing to fix on {on}"),
+        (GateStatus::Pass, _) => format!("{} on {on}", plural(fix, "optional fix", "optional fixes")),
     }
 }
 
-fn write_cat_chip(o: &mut String, slug: &str, label: &str, count: usize, active: bool) {
-    let cls = if active { "chip cat-chip active" } else { "chip cat-chip" };
-    let _ = write!(
+fn write_heading(o: &mut String, heading: &str, count: usize, note: &str) {
+    let _ = write!(o, "<h2>{heading} <span class=\"count\">{count}</span></h2><span class=\"note\">{note}</span>");
+}
+
+/// Start a collapsible section; the caller closes the `<details>`.
+fn open_fold(o: &mut String, id: &str, heading: &str, count: Option<usize>, note: &str, open: bool) {
+    let open = if open { " open" } else { "" };
+    let count = count.map(|n| format!(" <span class=\"count\">{n}</span>")).unwrap_or_default();
+    let _ = writeln!(
         o,
-        "<button type=\"button\" class=\"{cls}\" data-cat=\"{slug}\">{label} <span class=\"chip-count\">{count}</span></button>"
+        "<details class=\"group-fold quiet\" id=\"{id}\"{open}>\n<summary class=\"head\"><h2>{heading}{count}</h2><span class=\"note\">{note}</span>{CHEVRON}</summary>"
     );
 }
 
-fn domain_meta(d: Domain) -> (&'static str, &'static str, &'static str) {
+const CHEVRON: &str = "<svg class=\"chev\" aria-hidden=\"true\"><use href=\"#i-chev\"/></svg>";
+
+/// Symbol id and spoken name of a domain.
+fn domain_meta(d: Domain) -> (&'static str, &'static str) {
     match d {
-        Domain::Ssh => (
-            "ssh",
-            "SSH",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M6 8.5L10.5 12L6 15.5\" stroke=\"#4ade80\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M12.5 15.5H18\" stroke=\"#4ade80\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>",
-        ),
-        Domain::Tls => (
-            "tls",
-            "HTTPS / TLS",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"5.5\" y=\"10.5\" width=\"13\" height=\"9\" rx=\"2.4\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"12\" cy=\"15\" r=\"1.3\" fill=\"#ffffff\"/></svg>",
-        ),
-        Domain::Web => (
-            "web",
-            "Web Server",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"4.5\" y=\"5.5\" width=\"15\" height=\"5\" rx=\"1.5\" stroke=\"#ffffff\" stroke-width=\"1.9\"/><rect x=\"4.5\" y=\"13.5\" width=\"15\" height=\"5\" rx=\"1.5\" stroke=\"#ffffff\" stroke-width=\"1.9\"/><circle cx=\"8\" cy=\"8\" r=\"1\" fill=\"#ffffff\"/><circle cx=\"8\" cy=\"16\" r=\"1\" fill=\"#ffffff\"/><path d=\"M12 8h4.5M12 16h4.5\" stroke=\"#ffffff\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>",
-        ),
-        Domain::Certificates => (
-            "certs",
-            "Certificates",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"9.5\" r=\"4.5\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M9.5 13.5L8.2 19.5L12 17.6L15.8 19.5L14.5 13.5\" stroke=\"#ffffff\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
-        ),
-        Domain::Tailscale => (
-            "tailscale",
-            "Tailscale",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"7\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"12\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"17\" cy=\"7\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"7\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"12\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"17\" cy=\"12\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"7\" cy=\"17\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/><circle cx=\"12\" cy=\"17\" r=\"1.85\" fill=\"#ffffff\"/><circle cx=\"17\" cy=\"17\" r=\"1.7\" fill=\"rgba(255,255,255,0.42)\"/></svg>",
-        ),
-        Domain::WireGuard => (
-            "wireguard",
-            "WireGuard",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M12 4.5L18.5 7.2V12.2C18.5 16.1 15.7 18.9 12 20.2C8.3 18.9 5.5 16.1 5.5 12.2V7.2L12 4.5Z\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linejoin=\"round\"/><path d=\"M9 12.2C9 10.6 10.3 9.3 12 9.3C13.7 9.3 15 10.6 15 12.2\" stroke=\"#ffffff\" stroke-width=\"1.9\" stroke-linecap=\"round\"/><circle cx=\"12\" cy=\"14.2\" r=\"1.3\" fill=\"#ffffff\"/></svg>",
-        ),
-        Domain::Age => (
-            "age",
-            "age / sops",
-            "<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"12\" r=\"3.6\" stroke=\"#ffffff\" stroke-width=\"2\"/><path d=\"M12.6 12H19.5M16.5 12V15M19 12V14.5\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
-        ),
+        Domain::Ssh => ("ssh", "SSH"),
+        Domain::Tls => ("tls", "HTTPS / TLS"),
+        Domain::Web => ("web", "Web server"),
+        Domain::Certificates => ("certs", "Certificates"),
+        Domain::Tailscale => ("tailscale", "Tailscale"),
+        Domain::WireGuard => ("wireguard", "WireGuard"),
+        Domain::Age => ("age", "age / sops"),
     }
 }
 
-fn category_label(c: Category) -> &'static str {
-    match c {
-        Category::FixNow => "Fix Now",
-        Category::FixSoon => "Fix Soon",
-        Category::WaitingOnOthers => "Waiting on Others",
-        Category::CheckManually => "Check Manually",
+/// Color class and label of an issue's severity.
+fn severity_meta(s: Option<Tier>) -> (&'static str, &'static str) {
+    match s {
+        Some(Tier::P0) => (" sev-p0", "Critical"),
+        Some(Tier::P1) => (" sev-p1", "High"),
+        None => (" sev-p1", "Not allowed"),
+        Some(Tier::P2) => ("", "Medium"),
+        Some(Tier::P3) => ("", "Info"),
     }
 }
 
-fn write_issue_card(
-    o: &mut String,
-    index: usize,
-    cat_slug: &str,
-    fix_label: &str,
-    item: &Issue,
-    prompt: Option<&str>,
-) {
-    let sev_slug = severity_slug(item.severity);
-    let sev_text = severity_word(item.severity).to_uppercase();
-    let cat_label = category_label(item.category);
-    let (dom_slug, dom_label, dom_svg) = domain_meta(item.domain);
+fn write_issue(o: &mut String, n: usize, item: &Issue, prompt: Option<&str>, open: bool, show_targets: bool) {
+    let (slug, domain) = domain_meta(item.domain);
+    let (sev_class, sev) = severity_meta(item.severity);
+    let (cond_class, cond) = if item.conditional { (" sev-cond", " if in use") } else { ("", "") };
     let _ = write!(
         o,
-        "<details class=\"issue-card sev-{sev_slug}\" data-cat=\"{cat_slug}\" data-sev=\"{sev_slug}\" data-domain=\"{dom_slug}\">\n\
-         <summary class=\"issue-summary\">\n\
-         <span class=\"domain-tile domain-{dom_slug}\" title=\"{dom_label}\" aria-hidden=\"true\">{dom_svg}</span>\n\
-         <div class=\"issue-main\">\n\
-         <div class=\"issue-top-row\">\n\
-         <span class=\"issue-num\">#{index}</span>\n\
-         <h3 class=\"issue-title\">"
+        "<details class=\"issue\" id=\"issue-{n}\"{}>\n<summary>\
+         <svg class=\"icon icon-{slug}\" aria-hidden=\"true\"><use href=\"#i-{slug}\"/></svg>\
+         <h3 class=\"title\"><span class=\"num\">#{n}</span> <span class=\"vh\">{domain}: </span>",
+        if open { " open" } else { "" }
     );
     write_escaped(o, &item.title);
-    o.push_str("</h3>\n</div>\n<p class=\"issue-quint\">");
-    write_escaped(o, &item.summary);
-    let _ = write!(
-        o,
-        "</p>\n<div class=\"issue-badges\">\n\
-         <span class=\"badge badge-{sev_slug}\">{sev_text}</span>"
-    );
-    if item.conditional {
-        o.push_str("<span class=\"badge badge-cond\">IF IN USE</span>");
-    }
-    let _ = write!(o, "<span class=\"badge badge-cat\">{cat_label}</span>");
-    if item.is_actionable() {
-        let (rem_cls, rem_lbl) = match item.remediation {
-            Remediation::Automatic => ("badge-auto", "Automatic"),
-            Remediation::OperatorAction => ("badge-operator", "Operator Action"),
-        };
-        let _ = write!(o, "<span class=\"badge {rem_cls}\">{rem_lbl}</span>");
-    }
-    let _ = write!(o, "<span class=\"badge badge-domain\">{dom_label}</span>");
-    for t in &item.targets {
-        o.push_str("<span class=\"target-tag\">");
-        write_escaped(o, t);
+    o.push_str("</h3><span class=\"issue-action\">");
+    write_rich_text(o, &item.summary);
+    if show_targets {
+        o.push_str("<span class=\"targets\">");
+        write_escaped(o, &item.targets.join(", "));
         o.push_str("</span>");
     }
-    o.push_str("\n</div>\n</div>\n<div class=\"issue-right no-print\">");
-    if let Some(p) = prompt {
-        o.push_str("<button type=\"button\" class=\"copy-btn quick-copy-btn\" data-label=\"Copy prompt\" data-copy=\"");
-        write_escaped(o, p);
-        o.push_str("\">Copy prompt</button>");
-    }
-    o.push_str("<span class=\"issue-chevron\" aria-hidden=\"true\">&#x203A;</span></div>\n</summary>\n<div class=\"issue-body\">\n");
+    let _ = writeln!(o, "</span><span class=\"sev{sev_class}{cond_class}\">{sev}{cond}</span>{CHEVRON}</summary>\n<div class=\"body\">");
 
-    if !item.details.is_empty() {
-        o.push_str("<div class=\"issue-section\">\n<div class=\"section-label\">Observed</div>\n<ul class=\"detail-list\">\n");
-        for d in &item.details {
+    if let Some(c) = &item.caution {
+        o.push_str("<p class=\"caution\"><strong>Before you start:</strong> ");
+        write_rich_text(o, c);
+        o.push_str("</p>\n");
+    }
+    if !item.fix.is_empty() {
+        o.push_str("<h4>Steps</h4>\n<ol class=\"steps\">\n");
+        for step in &item.fix {
             o.push_str("<li>");
-            write_escaped(o, d);
+            write_step(o, step);
             o.push_str("</li>\n");
         }
-        o.push_str("</ul>\n</div>\n");
+        o.push_str("</ol>\n");
     }
-
-    if !item.fix.is_empty() {
+    if !item.details.is_empty() {
+        o.push_str("<h4>Found</h4>\n");
+        let (shown, rest) = item.details.split_at(item.details.len().min(FOUND_VISIBLE));
+        write_found(o, shown);
+        if !rest.is_empty() {
+            let _ = writeln!(o, "<details class=\"more\"><summary>Show {} more</summary>", rest.len());
+            write_found(o, rest);
+            o.push_str("</details>\n");
+        }
+    }
+    if let Some(p) = prompt {
         let _ = write!(
             o,
-            "<div class=\"issue-section fix-box\">\n<div class=\"section-label\">{fix_label}</div>\n<ol class=\"fix-list\">\n"
+            "<div class=\"prompt no-print\"><button type=\"button\" class=\"btn copy\" data-from=\"prompt-{n}\">Copy agent prompt</button>\
+             <details><summary>Show agent prompt</summary><pre id=\"prompt-{n}\">"
         );
-        for f in &item.fix {
-            o.push_str("<li>");
-            write_rich_text(o, f);
-            o.push_str("</li>\n");
-        }
-        o.push_str("</ol>\n</div>\n");
+        write_escaped(o, p);
+        o.push_str("</pre></details></div>\n");
     }
-
-    if let Some(prompt) = prompt {
-        o.push_str("<div class=\"issue-prompt no-print\">\n<details class=\"prompt-details\">\n<summary class=\"prompt-summary\">\n");
-        o.push_str("<span>Agent remediation prompt</span>");
-        o.push_str("<button type=\"button\" class=\"copy-btn prompt-copy-btn\" data-label=\"Copy agent prompt\" data-copy=\"");
-        write_escaped(o, prompt);
-        o.push_str("\">Copy agent prompt</button>\n</summary>\n<pre class=\"prompt-pre\">");
-        write_escaped(o, prompt);
-        o.push_str("</pre>\n</details>\n</div>\n");
-    }
-
     o.push_str("</div>\n</details>\n");
+}
+
+/// One step: prose, with each fenced block as a copyable command.
+fn write_step(o: &mut String, step: &str) {
+    for (code, text) in step_segments(step) {
+        if code {
+            o.push_str("<div class=\"cmd\"><pre><code>");
+            write_escaped(o, text);
+            o.push_str("</code></pre><button type=\"button\" class=\"copy\">Copy</button></div>");
+        } else {
+            write_rich_text(o, text);
+        }
+    }
+}
+
+fn write_found(o: &mut String, lines: &[String]) {
+    o.push_str("<ul class=\"found\">\n");
+    for l in lines {
+        o.push_str("<li>");
+        write_rich_text(o, l);
+        o.push_str("</li>\n");
+    }
+    o.push_str("</ul>\n");
+}
+
+fn write_appendix(o: &mut String, snapshot: &Snapshot, assessment: &Assessment) {
+    let note = format!(
+        "{}, {}",
+        plural(snapshot.targets.len(), "target", "targets"),
+        plural(assessment.findings.len(), "finding", "findings")
+    );
+    open_fold(o, "sec-appendix", "Technical appendix", None, &note, false);
+    o.push_str("<h3>Targets</h3>\n<div class=\"table-wrap\"><table>\n<thead><tr><th>Target ID</th><th>Owner</th><th>Modes</th><th>Scope / Endpoint</th></tr></thead>\n<tbody>\n");
+    for t in &snapshot.targets {
+        write_target_row(o, t);
+    }
+    o.push_str("</tbody>\n</table></div>\n<h3>Hashes</h3>\n<ul class=\"found\"><li>Evidence: ");
+    write_escaped(o, &assessment.evidence_hash);
+    o.push_str("</li><li>Policy: ");
+    write_escaped(o, &assessment.policy_hash);
+    o.push_str("</li></ul>\n<h3>Findings</h3>\n");
+    if assessment.findings.is_empty() {
+        o.push_str("<p class=\"meta\">No findings recorded.</p>\n");
+    } else {
+        o.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
+        o.push_str("<th>Severity</th><th>Verdict</th><th>Rule</th><th>Role</th><th>Algorithm</th><th>Target</th><th>Location</th><th>Key</th>");
+        o.push_str("</tr></thead>\n<tbody>\n");
+        for f in &assessment.findings {
+            write_finding_row(o, f);
+        }
+        o.push_str("</tbody>\n</table></div>\n");
+    }
+    o.push_str("</details>\n");
 }
 
 fn write_target_row(o: &mut String, t: &Target) {
@@ -604,38 +445,23 @@ fn write_target_row(o: &mut String, t: &Target) {
 }
 
 fn write_finding_row(o: &mut String, f: &Finding) {
-    let eff_sev = f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity);
-    let sev_slug = severity_slug(eff_sev);
-    let sev_word = severity_word(eff_sev).to_uppercase();
-    let alg = f.algorithm.as_deref().map(alg_name).unwrap_or_else(|| "—".to_string());
-    let verdict_cls = match f.verdict {
-        Verdict::Pass | Verdict::Stopgap => "verdict-ok",
-        Verdict::Fail | Verdict::LegacyException => "verdict-bad",
-        Verdict::Transitional | Verdict::Unknown => "verdict-warn",
+    let sev = match f.severity.filter(|_| f.verdict != Verdict::Unknown).or(f.conditional_severity) {
+        None if f.verdict == Verdict::Pass => "none",
+        s => severity_word(s),
     };
-
-    o.push_str("<tr><td><span class=\"badge badge-sm badge-");
-    o.push_str(sev_slug);
-    o.push_str("\">");
-    o.push_str(&sev_word);
-    o.push_str("</span></td><td><span class=\"verdict-text ");
-    o.push_str(verdict_cls);
-    o.push_str("\">");
-    o.push_str(f.verdict.as_str());
-    o.push_str("</span></td><td><code>");
+    let alg = f.algorithm.as_deref().map(alg_name).unwrap_or_default();
+    let _ = write!(o, "<tr><td>{sev}</td><td>{}</td><td>", f.verdict.as_str());
     write_escaped(o, &f.rule);
-    o.push_str("</code></td><td>");
-    o.push_str(role_label(f.role));
-    o.push_str("</td><td>");
+    let _ = write!(o, "</td><td>{}</td><td>", role_label(f.role));
     write_escaped(o, &alg);
-    o.push_str("</td><td><code>");
+    o.push_str("</td><td>");
     write_escaped(o, &f.target);
-    o.push_str("</code></td><td class=\"loc-cell\"><code>");
+    o.push_str("</td><td class=\"loc\">");
     write_escaped(o, &f.locator);
-    o.push_str("</code></td><td><code title=\"");
+    o.push_str("</td><td><code title=\"");
     write_escaped(o, &f.key);
     o.push_str("\">");
-    write_escaped(o, short_hash(&f.key));
+    write_escaped(o, f.key.get(..12).unwrap_or(&f.key));
     o.push_str("</code></td></tr>\n");
 }
 
@@ -662,28 +488,6 @@ fn role_label(r: Role) -> &'static str {
     }
 }
 
-fn severity_slug(s: Option<Tier>) -> &'static str {
-    match s {
-        Some(Tier::P0) => "p0",
-        Some(Tier::P1) => "p1",
-        Some(Tier::P2) => "p2",
-        Some(Tier::P3) => "p3",
-        None => "p1",
-    }
-}
-
-fn short_hash(h: &str) -> &str {
-    h.get(..12).unwrap_or(h)
-}
-
-fn status_icon(status: GateStatus) -> &'static str {
-    match status {
-        GateStatus::Pass => "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"7\" stroke=\"currentColor\" stroke-width=\"1.7\"/><path d=\"M5 8.2l2 2 4-4.2\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
-        GateStatus::Fail => "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"7\" stroke=\"currentColor\" stroke-width=\"1.7\"/><path d=\"M5.5 5.5l5 5M10.5 5.5l-5 5\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>",
-        GateStatus::Partial => "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"7\" stroke=\"currentColor\" stroke-width=\"1.7\"/><path d=\"M8 4.8v3.8M8 11.2h.01\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></svg>",
-    }
-}
-
 /// Escape text for safe inclusion in HTML text nodes and double-quoted attributes.
 fn write_escaped(o: &mut String, s: &str) {
     for ch in s.chars() {
@@ -698,35 +502,16 @@ fn write_escaped(o: &mut String, s: &str) {
     }
 }
 
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    write_escaped(&mut out, s);
-    out
-}
-
-/// Render plain text with paired `` `code` `` spans. Multi-token commands and
-/// config directives receive an inline copy button; all content is HTML-escaped.
+/// Render plain text with paired `` `code` `` spans; all content is HTML-escaped.
 fn write_rich_text(o: &mut String, s: &str) {
     let mut rest = s;
     while let Some(start) = rest.find('`') {
         write_escaped(o, &rest[..start]);
         let after = &rest[start + 1..];
         if let Some(end) = after.find('`') {
-            let code = &after[..end];
-            if !code.is_empty() {
-                let copyable = code.contains(' ') || code.contains('/') || code.contains(';') || code.contains('-');
-                if copyable {
-                    o.push_str("<span class=\"cmd-wrap\"><code>");
-                    write_escaped(o, code);
-                    o.push_str("</code><button type=\"button\" class=\"copy-btn no-print\" data-copy=\"");
-                    write_escaped(o, code);
-                    o.push_str("\" aria-label=\"Copy command\">Copy</button></span>");
-                } else {
-                    o.push_str("<code>");
-                    write_escaped(o, code);
-                    o.push_str("</code>");
-                }
-            }
+            o.push_str("<code>");
+            write_escaped(o, &after[..end]);
+            o.push_str("</code>");
             rest = &after[end + 1..];
         } else {
             // Unmatched backtick: render literally.
@@ -758,595 +543,259 @@ pub(crate) fn format_utc(unix_secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
+/// Each icon once, referenced by rows with `<use>`.
+const SYMBOLS: &str = r##"<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-ssh" viewBox="0 0 24 24"><g fill="none" stroke="#4ade80" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5 10.5 12l-5 4.5"/><path d="M13 17h6"/></g></symbol>
+<symbol id="i-tls" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2"><rect x="5.5" y="10.5" width="13" height="9" rx="2.4"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" stroke-linecap="round"/></g><circle cx="12" cy="15" r="1.3" fill="#fff"/></symbol>
+<symbol id="i-web" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="1.9"><rect x="4.5" y="5" width="15" height="6" rx="1.5"/><rect x="4.5" y="13" width="15" height="6" rx="1.5"/></g><circle cx="8" cy="8" r="1.1" fill="#fff"/><circle cx="8" cy="16" r="1.1" fill="#fff"/></symbol>
+<symbol id="i-certs" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="4.75"/><path d="M9 13.5 8 20l4-2.2 4 2.2-1-6.5"/></g></symbol>
+<symbol id="i-tailscale" viewBox="0 0 24 24"><g fill="#fff"><g opacity=".42"><circle cx="6" cy="6" r="2.1"/><circle cx="12" cy="6" r="2.1"/><circle cx="18" cy="6" r="2.1"/><circle cx="6" cy="18" r="2.1"/><circle cx="18" cy="18" r="2.1"/></g><circle cx="6" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="18" cy="12" r="2.1"/><circle cx="12" cy="18" r="2.1"/></g></symbol>
+<symbol id="i-wireguard" viewBox="0 0 24 24"><path d="M12 4l6.75 2.75v5.5c0 4-2.9 6.75-6.75 8-3.85-1.25-6.75-4-6.75-8v-5.5z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></symbol>
+<symbol id="i-age" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="12" r="4"/><path d="M12 12h8.5M16.5 12v3.25M20 12v2.5"/></g></symbol>
+<symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+"##;
+
 const STYLESHEET: &str = r#":root {
-  --bg: #f6f7fa;
-  --surface: #ffffff;
-  --surface-subtle: #f1f4f9;
-  --border: #e1e6ef;
-  --border-strong: #cbd3e1;
-  --ink: #111827;
-  --ink-muted: #556074;
-  --code-bg: #eef2f8;
-  --code-ink: #1e293b;
-  --pass: #059669;
-  --pass-bg: #ecfdf5;
-  --pass-bd: #a7f3d0;
-  --fail: #dc2626;
-  --fail-bg: #fef2f2;
-  --fail-bd: #fecaca;
-  --partial: #d97706;
-  --partial-bg: #fffbeb;
-  --partial-bd: #fde68a;
-  --p0: #dc2626;
-  --p0-bg: #fef2f2;
-  --p1: #ea580c;
-  --p1-bg: #fff7ed;
-  --p2: #ca8a04;
-  --p2-bg: #fefce8;
-  --p3: #2563eb;
-  --p3-bg: #eff6ff;
-  --waiting: #4f46e5;
-  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.04);
-  --radius: 12px;
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #17191c);
+  --inset: light-dark(#f3f4f6, #212429);
+  --rule: light-dark(#e1e4e8, #32363c);
+  --ctl: light-dark(#858c96, #707782);
+  --ink: light-dark(#1a1d21, #e4e6e9);
+  --muted: light-dark(#59616b, #a0a7b1);
+  --bad: light-dark(#b3261e, #ff8a80);
+  --warn: light-dark(#855400, #e3b341);
+  --good: light-dark(#1a6e3c, #6cc58c);
+  --focus: light-dark(#0b57d0, #8ab4f8);
+  --sans: system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --small: .8125rem;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #0b0f17;
-    --surface: #131a26;
-    --surface-subtle: #1a2333;
-    --border: #253146;
-    --border-strong: #34445f;
-    --ink: #f1f5f9;
-    --ink-muted: #94a3b8;
-    --code-bg: #1e293b;
-    --code-ink: #e2e8f0;
-    --pass: #34d399;
-    --pass-bg: rgba(16, 185, 129, 0.14);
-    --pass-bd: rgba(52, 211, 153, 0.35);
-    --fail: #f87171;
-    --fail-bg: rgba(239, 68, 68, 0.14);
-    --fail-bd: rgba(248, 113, 113, 0.35);
-    --partial: #fbbf24;
-    --partial-bg: rgba(245, 158, 11, 0.14);
-    --partial-bd: rgba(251, 191, 36, 0.35);
-    --p0: #f87171;
-    --p0-bg: rgba(239, 68, 68, 0.16);
-    --p1: #fb923c;
-    --p1-bg: rgba(249, 115, 22, 0.16);
-    --p2: #facc15;
-    --p2-bg: rgba(234, 179, 8, 0.15);
-    --p3: #60a5fa;
-    --p3-bg: rgba(59, 130, 246, 0.16);
-    --waiting: #818cf8;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.25);
-  }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden], html:not(.js) .copy, html:not(.js) .js-only { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 .9375rem/1.467 var(--sans); overflow-wrap: anywhere; }
+.page { max-width: 55rem; margin: 0 auto; padding: 32px 24px 48px; }
+code, pre, .found { font-family: var(--mono); font-size: var(--small); line-height: 1.54; font-variant-ligatures: none; }
+code code, pre code, .found code { font-size: inherit; }
+pre { margin: 0; white-space: pre-wrap; }
+button { font: inherit; color: inherit; cursor: pointer; }
+summary { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
+[id] { scroll-margin-top: 16px; }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+h1 { margin: 0; font-size: 1.5rem; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; text-wrap: balance; }
+h1 span { margin-right: .2em; }
+.v-fail { color: var(--bad); }
+.v-partial { color: var(--warn); }
+.v-pass { color: var(--good); }
+.bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-top: 8px; }
+.bar p { margin: 0; }
+.bar a { white-space: nowrap; }
+a { color: inherit; text-decoration-color: var(--ctl); text-underline-offset: 3px; }
+a:hover { text-decoration-color: currentColor; }
+.meta { margin: 4px 0 0; font-size: var(--small); line-height: 1.54; color: var(--muted); }
+.meta code { user-select: all; }
+.link { min-height: 24px; padding: 0; border: 0; background: none; font-size: var(--small); color: var(--muted); }
+.link:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.btn { min-height: 28px; min-width: 10.5em; padding: 0 12px; border: 1px solid var(--ctl); border-radius: 6px; background: none; font-size: var(--small); }
+.btn:hover { background: var(--inset); }
+
+.group, .group-fold { margin-top: 32px; }
+.group-fold + .group-fold { margin-top: 12px; }
+.head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
+.group-fold:not([open]) > .head { margin-bottom: 0; }
+h2 { margin: 0; font-size: 1.0625rem; line-height: 1.41; font-weight: 600; }
+.count { font-weight: 400; color: var(--muted); }
+.note { margin-right: auto; font-size: var(--small); color: var(--muted); }
+summary.head, .issue > summary { list-style: none; }
+summary.head::-webkit-details-marker, .issue > summary::-webkit-details-marker { display: none; }
+summary.head { margin-left: -8px; margin-right: -8px; padding: 4px 8px; }
+.issue > summary:hover, summary.head:hover { background: var(--inset); }
+.chev { width: 16px; height: 16px; color: var(--muted); transition: transform 120ms ease-out; }
+summary.head .chev { align-self: center; }
+details[open] > summary > .chev { transform: rotate(90deg); }
+
+.issue { border-top: 1px solid var(--rule); }
+.issue:last-of-type { border-bottom: 1px solid var(--rule); }
+.issue > summary {
+  display: grid; grid-template: "icon title sev chev" auto "icon action sev chev" auto / 28px minmax(0, 1fr) auto 16px;
+  column-gap: 12px; align-items: start; margin: 0 -8px; padding: 10px 8px;
 }
-:root[data-theme="dark"] {
-  --bg: #0b0f17;
-  --surface: #131a26;
-  --surface-subtle: #1a2333;
-  --border: #253146;
-  --border-strong: #34445f;
-  --ink: #f1f5f9;
-  --ink-muted: #94a3b8;
-  --code-bg: #1e293b;
-  --code-ink: #e2e8f0;
-  --pass: #34d399;
-  --pass-bg: rgba(16, 185, 129, 0.14);
-  --pass-bd: rgba(52, 211, 153, 0.35);
-  --fail: #f87171;
-  --fail-bg: rgba(239, 68, 68, 0.14);
-  --fail-bd: rgba(248, 113, 113, 0.35);
-  --partial: #fbbf24;
-  --partial-bg: rgba(245, 158, 11, 0.14);
-  --partial-bd: rgba(251, 191, 36, 0.35);
-  --p0: #f87171;
-  --p0-bg: rgba(239, 68, 68, 0.16);
-  --p1: #fb923c;
-  --p1-bg: rgba(249, 115, 22, 0.16);
-  --p2: #facc15;
-  --p2-bg: rgba(234, 179, 8, 0.15);
-  --p3: #60a5fa;
-  --p3-bg: rgba(59, 130, 246, 0.16);
-  --waiting: #818cf8;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.25);
+.issue > summary:focus-visible, summary.head:focus-visible { outline-offset: -2px; }
+.icon {
+  grid-area: icon; width: 28px; height: 28px; margin-top: 6px; padding: 4px; border-radius: 7px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), inset 0 0 0 1px light-dark(transparent, rgba(255, 255, 255, .14)); print-color-adjust: exact; -webkit-print-color-adjust: exact;
 }
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
-  font-size: 15px;
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
+.icon-ssh { background: #1f2633; }
+.icon-tls { background: #0f766e; }
+.icon-web { background: #4338ca; }
+.icon-certs { background: #c2410c; }
+.icon-tailscale { background: #1d4ed8; }
+.icon-wireguard { background: #b91c1c; }
+.icon-age { background: #6d28d9; }
+.title { grid-area: title; margin: 0; font-size: inherit; font-weight: 600; }
+.num { font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+.issue-action { grid-area: action; font-size: var(--small); line-height: 1.54; color: var(--muted); }
+.targets { margin-left: 12px; }
+.sev { grid-area: sev; font-size: var(--small); line-height: 22px; text-align: right; color: var(--muted); }
+.sev-p0 { color: var(--bad); font-weight: 600; }
+.sev-p1 { color: var(--warn); font-weight: 600; }
+.sev-cond { font-weight: 400; }
+.issue > summary .chev { grid-area: chev; margin-top: 3px; }
+.quiet .title { font-weight: 400; }
+.quiet .sev { color: var(--muted); font-weight: 400; }
+
+.body { padding: 8px 28px 24px 40px; }
+h4 { margin: 16px 0 4px; font-size: var(--small); font-weight: 600; }
+.body > h4:first-child { margin-top: 0; }
+.caution { margin: 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--warn); max-width: 68ch; }
+.steps { margin: 0; padding-left: 24px; }
+.steps li { margin-top: 8px; max-width: 68ch; }
+.steps li:has(.cmd) { max-width: none; }
+.steps li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.steps code { user-select: all; }
+.found, .plain { margin: 0; padding: 0; list-style: none; }
+.found li { padding-left: 2ch; text-indent: -2ch; }
+.plain { font-size: var(--small); }
+.plain li { margin-top: 4px; }
+.more > summary, .prompt summary { font-size: var(--small); color: var(--muted); }
+
+.cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; margin: 4px 0 8px; background: var(--inset); border-radius: 6px; }
+.cmd pre { padding: 8px 0 8px 12px; }
+.cmd .copy { min-width: 5.5em; padding: 8px 12px; border: 0; border-radius: 6px; background: none; font-size: var(--small); line-height: 1.54; color: var(--muted); text-align: right; }
+.cmd .copy:hover { color: var(--ink); }
+.copy.copied, .cmd .copy.copied { color: var(--good); }
+.prompt { margin-top: 20px; }
+.prompt details { margin-top: 8px; }
+pre[id] { margin: 8px 0 16px; padding: 12px; max-height: 22rem; overflow: auto; background: var(--inset); border-radius: 6px; }
+
+#sec-appendix h3 { margin: 16px 0 4px; font-size: var(--small); font-weight: 600; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: var(--small); text-align: left; }
+th, td { padding: 4px 16px 4px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 600; white-space: nowrap; }
+td { overflow-wrap: normal; }
+td.loc { min-width: 16rem; overflow-wrap: anywhere; }
+footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-top: 40px; font-size: var(--small); color: var(--muted); }
+footer span { margin-right: auto; }
+
+@media (max-width: 600px) {
+  .page { padding: 24px 16px 40px; }
+  .note { flex-basis: 100%; order: 1; }
+  .head .btn { order: 2; }
+  .head .chev { margin-left: auto; }
+  .issue > summary { grid-template: "icon title chev" auto "icon action action" auto "icon sev sev" auto / 28px minmax(0, 1fr) 16px; }
+  .sev { text-align: left; }
+  .body { padding-left: 0; padding-right: 0; }
 }
-code {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
-  font-size: 0.87em;
-  background: var(--code-bg);
-  color: var(--code-ink);
-  padding: 0.12em 0.42em;
-  border-radius: 5px;
-  word-break: break-word;
-}
-.page { max-width: 1060px; margin: 0 auto; padding: 24px 20px 56px; }
-.topbar {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 16px; margin-bottom: 18px; flex-wrap: wrap;
-}
-.brand { display: flex; align-items: center; gap: 10px; }
-.brand-mark {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-weight: 700; font-size: 13px; letter-spacing: 0.04em;
-  padding: 4px 9px; border-radius: 7px;
-  background: var(--ink); color: var(--bg);
-}
-.brand-sub { font-weight: 600; color: var(--ink-muted); font-size: 14px; }
-.topbar-actions { display: flex; gap: 8px; }
-.btn {
-  appearance: none; border: 1px solid var(--border); background: var(--surface);
-  color: var(--ink); font: inherit; font-size: 13px; font-weight: 500;
-  padding: 6px 12px; border-radius: 8px; cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-.btn:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
-.btn-sm { font-size: 12.5px; padding: 5px 10px; }
-.hero {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: 16px; padding: 24px 26px 20px; box-shadow: var(--shadow);
-  position: relative; overflow: hidden; margin-bottom: 18px;
-}
-.hero::before {
-  content: ""; position: absolute; inset: 0 0 auto 0; height: 4px;
-}
-.hero-pass::before { background: var(--pass); }
-.hero-fail::before { background: var(--fail); }
-.hero-partial::before { background: var(--partial); }
-.hero-top {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  gap: 24px; flex-wrap: wrap;
-}
-.verdict-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.verdict-pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-weight: 700; font-size: 12px; letter-spacing: 0.06em;
-  padding: 4px 10px; border-radius: 999px; border: 1px solid transparent;
-}
-.pill-pass { color: var(--pass); background: var(--pass-bg); border-color: var(--pass-bd); }
-.pill-fail { color: var(--fail); background: var(--fail-bg); border-color: var(--fail-bd); }
-.pill-partial { color: var(--partial); background: var(--partial-bg); border-color: var(--partial-bd); }
-.profile-pill, .strict-pill {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
-  background: var(--surface-subtle); border: 1px solid var(--border); color: var(--ink-muted);
-}
-.strict-pill { color: var(--p1); border-color: var(--p1); background: var(--p1-bg); }
-.hero-title { margin: 0 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
-.hero-sub { margin: 0; color: var(--ink-muted); font-size: 14px; }
-.readiness-box {
-  min-width: 190px; background: var(--surface-subtle); border: 1px solid var(--border);
-  border-radius: 12px; padding: 12px 16px;
-}
-.readiness-val { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; }
-.readiness-lbl { font-size: 12.5px; color: var(--ink-muted); margin: 2px 0 8px; }
-.progress-track { height: 7px; border-radius: 999px; background: var(--border); overflow: hidden; }
-.progress-fill { height: 100%; border-radius: 999px; }
-.fill-pass { background: var(--pass); }
-.fill-fail { background: var(--fail); }
-.fill-partial { background: var(--partial); }
-.meta-strip {
-  display: flex; flex-wrap: wrap; gap: 10px 18px;
-  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
-  font-size: 13px; color: var(--ink-muted);
-}
-.meta-item strong { color: var(--ink); font-weight: 600; }
-.meta-warn strong { color: var(--fail); }
-.kpi-grid {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px; margin-bottom: 18px;
-}
-@media (max-width: 820px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.kpi {
-  display: flex; flex-direction: column; align-items: flex-start; text-align: left;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 14px 16px; box-shadow: var(--shadow); font: inherit; color: var(--ink);
-  transition: transform 0.12s, border-color 0.15s;
-}
-button.kpi { cursor: pointer; }
-button.kpi:hover { border-color: var(--border-strong); transform: translateY(-1px); }
-.kpi-zero { opacity: 0.65; }
-.kpi-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-muted); }
-.kpi-value { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; margin: 4px 0 2px; }
-.kpi-hint { font-size: 12px; color: var(--ink-muted); }
-.kpi-auto .kpi-value { color: var(--p3); }
-.kpi-operator .kpi-value { color: var(--p0); }
-.kpi-waiting .kpi-value { color: var(--waiting); }
-.kpi-check .kpi-value { color: var(--p2); }
-.kpi-ok .kpi-value { color: var(--pass); }
-.delta-banner {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-  gap: 10px; background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 12px 16px; margin-bottom: 18px; font-size: 13.5px;
-}
-.delta-title { color: var(--ink-muted); font-weight: 500; }
-.delta-pills { display: flex; gap: 8px; flex-wrap: wrap; }
-.delta-pill { font-weight: 600; font-size: 12.5px; padding: 3px 10px; border-radius: 999px; }
-.delta-fixed { color: var(--pass); background: var(--pass-bg); }
-.delta-new { color: var(--fail); background: var(--fail-bg); }
-.delta-unobs { color: var(--partial); background: var(--partial-bg); }
-.controls {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-  gap: 10px; margin-bottom: 18px; padding: 12px 14px;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-}
-.controls-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip {
-  appearance: none; border: 1px solid var(--border); background: var(--surface-subtle);
-  color: var(--ink-muted); font: inherit; font-size: 12.5px; font-weight: 600;
-  padding: 5px 10px; border-radius: 999px; cursor: pointer;
-  display: inline-flex; align-items: center; gap: 5px;
-}
-.chip:hover { color: var(--ink); border-color: var(--border-strong); }
-.chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-.chip-count { opacity: 0.75; font-size: 11.5px; }
-.search-input {
-  border: 1px solid var(--border); background: var(--bg); color: var(--ink);
-  font: inherit; font-size: 13px; padding: 6px 11px; border-radius: 8px; min-width: 210px;
-}
-.search-input:focus { outline: 2px solid var(--p3); outline-offset: 1px; }
-.issue-group { margin-bottom: 24px; }
-.group-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 12px; }
-.group-title { margin: 0; font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
-.group-auto { color: var(--p3); }
-.group-operator { color: var(--p0); }
-.group-waiting { color: var(--waiting); }
-.group-check { color: var(--p2); }
-.group-sub { font-size: 13px; color: var(--ink-muted); }
-.group-count {
-  font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
-  background: var(--surface-subtle); border: 1px solid var(--border); color: var(--ink-muted);
-}
-.issue-card {
-  background: var(--surface); border: 1px solid var(--border);
-  border-left: 4px solid var(--border-strong); border-radius: var(--radius);
-  margin-bottom: 10px; box-shadow: var(--shadow);
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-.issue-card:hover { border-color: var(--border-strong); }
-.issue-card.sev-p0 { border-left-color: var(--p0); }
-.issue-card.sev-p1 { border-left-color: var(--p1); }
-.issue-card.sev-p2 { border-left-color: var(--p2); }
-.issue-card.sev-p3 { border-left-color: var(--p3); }
-.issue-summary {
-  display: flex; align-items: flex-start; gap: 14px;
-  padding: 14px 16px; cursor: pointer; list-style: none;
-  border-radius: var(--radius);
-}
-.issue-summary::-webkit-details-marker { display: none; }
-.issue-card[open] > .issue-summary {
-  border-bottom: 1px solid var(--border);
-  border-radius: var(--radius) var(--radius) 0 0;
-}
-.domain-tile {
-  width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  margin-top: 1px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 3px rgba(15, 23, 42, 0.2);
-}
-.domain-ssh { background: linear-gradient(160deg, #27303f, #131822); }
-.domain-tls { background: linear-gradient(160deg, #0d9488, #0f766e); }
-.domain-web { background: linear-gradient(160deg, #6366f1, #4338ca); }
-.domain-certs { background: linear-gradient(160deg, #ea580c, #c2410c); }
-.domain-tailscale { background: linear-gradient(160deg, #2563eb, #1d4ed8); }
-.domain-wireguard { background: linear-gradient(160deg, #dc2626, #991b1b); }
-.domain-age { background: linear-gradient(160deg, #7c3aed, #5b21b6); }
-.issue-main { flex: 1; min-width: 0; }
-.issue-top-row { display: flex; align-items: baseline; gap: 8px; }
-.issue-num { font-family: ui-monospace, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--ink-muted); flex-shrink: 0; }
-.issue-title { margin: 0; font-size: 15.5px; font-weight: 650; line-height: 1.32; color: var(--ink); }
-.issue-quint { margin: 3px 0 8px; font-size: 13.5px; color: var(--ink-muted); line-height: 1.4; }
-.issue-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.issue-right {
-  display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-top: 2px;
-}
-.quick-copy-btn { padding: 4px 9px; font-size: 12px; }
-.issue-chevron {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 24px; height: 24px; border-radius: 6px;
-  font-size: 18px; line-height: 1; color: var(--ink-muted);
-  transition: transform 0.16s ease, background 0.15s;
-}
-.issue-summary:hover .issue-chevron { background: var(--surface-subtle); color: var(--ink); }
-.issue-card[open] > .issue-summary .issue-chevron { transform: rotate(90deg); }
-.issue-body { padding: 14px 18px 16px 68px; }
-@media (max-width: 640px) {
-  .issue-summary { flex-wrap: wrap; }
-  .issue-body { padding: 12px 14px 14px; }
-}
-.badge {
-  font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em;
-  padding: 2px 7px; border-radius: 6px; text-transform: uppercase;
-}
-.badge-sm { font-size: 10.5px; padding: 1px 6px; }
-.badge-p0 { color: var(--p0); background: var(--p0-bg); }
-.badge-p1 { color: var(--p1); background: var(--p1-bg); }
-.badge-p2 { color: var(--p2); background: var(--p2-bg); }
-.badge-p3 { color: var(--p3); background: var(--p3-bg); }
-.badge-cond { color: var(--ink-muted); background: var(--surface-subtle); border: 1px solid var(--border); }
-.badge-cat { color: var(--ink-muted); background: transparent; border: 1px solid var(--border); font-weight: 600; }
-.badge-domain { color: var(--ink-muted); background: var(--surface-subtle); font-weight: 600; }
-.badge-auto { color: var(--p3); background: var(--p3-bg); }
-.badge-operator { color: var(--p1); background: var(--p1-bg); }
-.target-tag {
-  font-family: ui-monospace, Menlo, monospace; font-size: 11px;
-  color: var(--ink-muted); background: var(--surface-subtle);
-  padding: 2px 7px; border-radius: 5px;
-}
-.issue-section { margin-top: 10px; }
-.issue-section:first-child { margin-top: 0; }
-.section-label {
-  font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
-  color: var(--ink-muted); margin-bottom: 6px;
-}
-.detail-list {
-  margin: 0; padding-left: 18px; font-size: 13.5px; color: var(--ink-muted);
-}
-.detail-list li { margin-bottom: 3px; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.8px; color: var(--ink); }
-.fix-box {
-  background: var(--surface-subtle); border: 1px solid var(--border);
-  border-radius: 10px; padding: 12px 14px;
-}
-.fix-list { margin: 0; padding-left: 20px; font-size: 14px; }
-.fix-list li { margin-bottom: 6px; }
-.fix-list li:last-child { margin-bottom: 0; }
-.cmd-wrap { display: inline-flex; align-items: center; gap: 4px; vertical-align: baseline; max-width: 100%; flex-wrap: wrap; }
-.copy-btn {
-  appearance: none; border: 1px solid var(--border-strong); background: var(--surface);
-  color: var(--ink-muted); font: inherit; font-size: 11px; font-weight: 600;
-  padding: 1px 6px; border-radius: 5px; cursor: pointer;
-}
-.copy-btn:hover { color: var(--ink); border-color: var(--ink-muted); }
-.copy-btn.copied { color: var(--pass); border-color: var(--pass); }
-.btn-primary {
-  background: var(--ink); color: var(--bg); border-color: var(--ink);
-}
-.btn-primary:hover { opacity: 0.88; background: var(--ink); color: var(--bg); border-color: var(--ink); }
-.btn-primary.copied { background: var(--pass); border-color: var(--pass); color: #ffffff; }
-.prompt-panel {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); margin-bottom: 16px; box-shadow: var(--shadow);
-}
-.issue-prompt { margin-top: 10px; }
-.prompt-details {
-  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle);
-}
-.prompt-summary {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 9px 12px; cursor: pointer; font-size: 13px; font-weight: 600;
-  color: var(--ink); list-style: none; flex-wrap: wrap;
-}
-.prompt-summary::-webkit-details-marker { display: none; }
-.prompt-summary > span::before {
-  content: "▸"; display: inline-block; margin-right: 7px; color: var(--ink-muted); transition: transform 0.15s;
-}
-.prompt-panel[open] > .prompt-summary > span::before,
-.prompt-details[open] > .prompt-summary > span::before { transform: rotate(90deg); }
-.prompt-meta { font-weight: 500; color: var(--ink-muted); }
-.prompt-copy-btn { padding: 3px 9px; font-size: 12px; }
-.prompt-pre {
-  margin: 0; padding: 12px 14px; border-top: 1px solid var(--border);
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
-  font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
-  background: var(--code-bg); color: var(--code-ink); border-radius: 0 0 10px 10px;
-  max-height: 360px; overflow-y: auto;
-}
-.empty-pass {
-  text-align: center; background: var(--surface); border: 1px solid var(--pass-bd);
-  border-radius: 16px; padding: 36px 24px; margin-bottom: 20px; box-shadow: var(--shadow);
-}
-.empty-pass-icon {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 44px; height: 44px; border-radius: 50%;
-  background: var(--pass-bg); color: var(--pass); margin-bottom: 10px;
-}
-.empty-pass h2 { margin: 0 0 6px; font-size: 19px; }
-.empty-pass p { margin: 0; color: var(--ink-muted); }
-.empty-filter {
-  text-align: center; padding: 28px; background: var(--surface);
-  border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--ink-muted);
-}
-.callout-panel {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 16px 20px; margin: 20px 0;
-  display: grid; gap: 14px;
-}
-.callout-block h3 {
-  margin: 0 0 6px; font-size: 13px; font-weight: 700; text-transform: uppercase;
-  letter-spacing: 0.05em; color: var(--ink-muted);
-}
-.callout-list { margin: 0; padding-left: 18px; font-size: 13.5px; }
-.callout-list li { margin-bottom: 4px; }
-.appendix {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); margin-top: 22px; box-shadow: var(--shadow);
-}
-.appendix-summary {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 14px 18px; cursor: pointer; font-weight: 650; list-style: none;
-}
-.appendix-summary::-webkit-details-marker { display: none; }
-.appendix-summary::before {
-  content: "▸"; display: inline-block; margin-right: 8px; transition: transform 0.15s; color: var(--ink-muted);
-}
-.appendix[open] .appendix-summary::before { transform: rotate(90deg); }
-.appendix-meta { font-size: 12.5px; font-weight: 500; color: var(--ink-muted); margin-left: auto; }
-.appendix-body { padding: 4px 18px 18px; border-top: 1px solid var(--border); }
-.appendix-body h3 { font-size: 13.5px; font-weight: 700; margin: 14px 0 8px; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.05em; }
-.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
-th, td { padding: 8px 11px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { background: var(--surface-subtle); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); white-space: nowrap; }
-tr:last-child td { border-bottom: none; }
-.loc-cell { max-width: 260px; word-break: break-all; }
-.verdict-text { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; font-weight: 700; }
-.verdict-ok { color: var(--pass); }
-.verdict-bad { color: var(--fail); }
-.verdict-warn { color: var(--partial); }
-.muted { color: var(--ink-muted); font-size: 13.5px; }
-.footer {
-  display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
-  margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border);
-  font-size: 12.5px; color: var(--ink-muted);
-}
+@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
 @media print {
-  :root, :root[data-theme="dark"] {
-    --bg: #ffffff; --surface: #ffffff; --surface-subtle: #f8fafc;
-    --border: #d1d5db; --border-strong: #9ca3af; --ink: #111827; --ink-muted: #4b5563;
-    --code-bg: #f3f4f6; --code-ink: #111827; --shadow: none;
-  }
-  .no-print { display: none !important; }
+  @page { margin: 16mm; }
+  :root, :root[data-theme] { color-scheme: light; font-size: 13px; }
+  .no-print, .chev, .copy, .link, .more > summary, #sec-appendix:not([open]) { display: none !important; }
   .page { max-width: none; padding: 0; }
-  .issue-card, .hero, .callout-panel { break-inside: avoid; box-shadow: none; }
-}"#;
+  .issue > summary, summary.head { margin-left: 0; margin-right: 0; padding-left: 0; padding-right: 0; }
+  .cmd { border: 1px solid var(--ctl); background: none; }
+  .issue > summary, .head, h3, h4 { break-after: avoid; }
+  .cmd, .steps li { break-inside: avoid; }
+}
+"#;
 
-const SCRIPT: &str = r#"(function () {
+const SCRIPT: &str = r##"(function () {
+  "use strict";
   var root = document.documentElement;
-  var toggle = document.getElementById("theme-toggle");
-  function currentTheme() {
-    var attr = root.getAttribute("data-theme");
-    if (attr) return attr;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  var FOLDS = "details.issue, details.group-fold:not(#sec-appendix)";
+  function id(name) { return document.getElementById(name); }
+  function all(sel) { return Array.from(document.querySelectorAll(sel)); }
+  function openAncestors(el) {
+    for (; el; el = el.parentElement) if (el.tagName === "DETAILS") el.open = true;
   }
-  function syncToggle() {
-    if (toggle) toggle.textContent = currentTheme() === "dark" ? "Light mode" : "Dark mode";
-  }
-  syncToggle();
-  if (toggle) {
-    toggle.addEventListener("click", function () {
-      root.setAttribute("data-theme", currentTheme() === "dark" ? "light" : "dark");
-      syncToggle();
-    });
-  }
+  root.classList.add("js");
 
-  var activeCat = "all";
-  var activeSev = "all";
-  var query = "";
-  var cards = Array.prototype.slice.call(document.querySelectorAll(".issue-card"));
-  var groups = Array.prototype.slice.call(document.querySelectorAll(".issue-group"));
-  var noMatches = document.getElementById("no-matches");
-
-  function applyFilters() {
-    var visible = 0;
-    cards.forEach(function (card) {
-      var catOk = activeCat === "all" || card.getAttribute("data-cat") === activeCat;
-      var sevOk = activeSev === "all" || card.getAttribute("data-sev") === activeSev;
-      var textOk = !query || card.textContent.toLowerCase().indexOf(query) !== -1;
-      var show = catOk && sevOk && textOk;
-      card.hidden = !show;
-      if (show) visible++;
-    });
-    groups.forEach(function (g) {
-      var any = g.querySelector(".issue-card:not([hidden])") !== null;
-      g.hidden = !any;
-    });
-    if (noMatches) noMatches.hidden = visible > 0;
-    syncExpand();
+  // Copy
+  var status = id("copy-status");
+  function flash(btn, message, ok) {
+    btn.dataset.label = btn.dataset.label || btn.textContent;
+    clearTimeout(btn.timer);
+    btn.textContent = status.textContent = message;
+    btn.classList.toggle("copied", ok);
+    btn.timer = setTimeout(function () {
+      btn.textContent = btn.dataset.label;
+      btn.classList.remove("copied");
+      status.textContent = "";
+    }, 1400);
   }
-
-  function setCat(cat) {
-    activeCat = cat;
-    document.querySelectorAll(".cat-chip").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-cat") === cat);
-    });
-    applyFilters();
-  }
-
-  document.querySelectorAll(".cat-chip").forEach(function (b) {
-    b.addEventListener("click", function () { setCat(b.getAttribute("data-cat")); });
-  });
-  document.querySelectorAll("[data-kpi-cat]").forEach(function (b) {
-    b.addEventListener("click", function () {
-      var c = b.getAttribute("data-kpi-cat");
-      setCat(activeCat === c ? "all" : c);
-    });
-  });
-  document.querySelectorAll(".sev-chip").forEach(function (b) {
-    b.addEventListener("click", function () {
-      activeSev = b.getAttribute("data-sev");
-      document.querySelectorAll(".sev-chip").forEach(function (x) {
-        x.classList.toggle("active", x === b);
-      });
-      applyFilters();
-    });
-  });
-  var search = document.getElementById("issue-search");
-  if (search) {
-    search.addEventListener("input", function () {
-      query = search.value.trim().toLowerCase();
-      applyFilters();
-    });
-  }
-  var expandBtn = document.getElementById("expand-toggle");
-  function syncExpand() {
-    if (!expandBtn) return;
-    var vis = cards.filter(function (c) { return !c.hidden; });
-    var allOpen = vis.length > 0 && vis.every(function (c) { return c.open; });
-    expandBtn.textContent = allOpen ? "Collapse all" : "Expand all";
-    expandBtn.setAttribute("aria-expanded", allOpen ? "true" : "false");
-  }
-  if (expandBtn) {
-    expandBtn.addEventListener("click", function () {
-      var vis = cards.filter(function (c) { return !c.hidden; });
-      var openNext = !vis.every(function (c) { return c.open; });
-      vis.forEach(function (c) { c.open = openNext; });
-      syncExpand();
-    });
-    cards.forEach(function (c) { c.addEventListener("toggle", syncExpand); });
-  }
-  window.addEventListener("beforeprint", function () {
-    cards.forEach(function (c) { if (!c.hidden) c.open = true; });
-  });
-
-  function copyText(text, onDone) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(onDone, function () { fallbackCopy(text, onDone); });
-    } else {
-      fallbackCopy(text, onDone);
+  function copy(btn) {
+    var src = btn.dataset.from ? id(btn.dataset.from) : btn.parentNode.querySelector("code");
+    function selectInstead() {
+      src.hidden = false;
+      openAncestors(src);
+      getSelection().selectAllChildren(src);
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) {}
+      flash(btn, ok ? "Copied" : "Press Ctrl/Cmd-C", ok);
     }
-  }
-  function fallbackCopy(text, onDone) {
-    var ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      if (document.execCommand("copy")) onDone();
-    } catch (_) {}
-    document.body.removeChild(ta);
+    if (!navigator.clipboard) return selectInstead();
+    navigator.clipboard.writeText(src.textContent).then(function () { flash(btn, "Copied", true); }, selectInstead);
   }
 
+  // Links into folded sections
+  function reveal(hash) {
+    var el = hash && id(hash.slice(1));
+    if (!el) return;
+    openAncestors(el);
+    el.scrollIntoView();
+  }
   document.addEventListener("click", function (ev) {
-    var btn = ev.target && ev.target.closest ? ev.target.closest(".copy-btn") : null;
-    if (!btn) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    var text = btn.getAttribute("data-copy") || "";
-    var orig = btn.getAttribute("data-label") || "Copy";
-    copyText(text, function () {
-      btn.textContent = "Copied";
-      btn.classList.add("copied");
-      setTimeout(function () {
-        btn.textContent = orig;
-        btn.classList.remove("copied");
-      }, 1400);
-    });
+    var btn = ev.target.closest(".copy");
+    if (btn) return copy(btn);
+    var link = ev.target.closest('a[href^="#"]');
+    if (link) reveal(link.hash);
   });
-})();"#;
+  window.addEventListener("hashchange", function () { reveal(location.hash); });
+  reveal(location.hash);
+
+  // Expand all
+  var expand = id("expand-toggle");
+  if (expand) {
+    var opened = false;
+    expand.addEventListener("click", function () {
+      opened = !opened;
+      all(FOLDS).forEach(function (d) { d.open = opened; });
+      expand.textContent = opened ? "Collapse all" : "Expand all";
+    });
+  }
+
+  // Theme
+  var theme = id("theme-toggle");
+  var system = matchMedia("(prefers-color-scheme: dark)");
+  function isDark() { return root.dataset.theme ? root.dataset.theme === "dark" : system.matches; }
+  function labelTheme() { theme.textContent = isDark() ? "Light mode" : "Dark mode"; }
+  theme.addEventListener("click", function () {
+    root.dataset.theme = isDark() ? "light" : "dark";
+    labelTheme();
+  });
+  system.addEventListener("change", labelTheme);
+  labelTheme();
+
+  // Print
+  var before = null;
+  id("print").addEventListener("click", function () { window.print(); });
+  window.addEventListener("beforeprint", function () {
+    before = before || all(FOLDS + ", details.more").map(function (d) { return [d, d.open]; });
+    before.forEach(function (p) { p[0].open = true; });
+  });
+  window.addEventListener("afterprint", function () {
+    (before || []).forEach(function (p) { p[0].open = p[1]; });
+    before = null;
+  });
+})();
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -1473,10 +922,10 @@ mod tests {
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("PASS"));
         assert!(html.contains("IMMEDIATE_HYBRID"));
-        assert!(html.contains("No problems found under this profile"));
+        assert!(html.contains("Nothing to fix on this machine"));
+        assert!(html.contains("1 check OK"));
         assert!(html.contains("2026-12-02 23:23:34 UTC"));
         assert!(!html.contains("Copy agent prompt"));
-        assert!(!html.contains("<details class=\"prompt-panel"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("http://"));
     }
@@ -1511,30 +960,32 @@ mod tests {
             },
         );
         assert!(html.contains("FAIL"));
-        assert!(html.contains("Automatic Fixes"));
-        assert!(html.contains("Requires Operator Action"));
-        assert!(html.contains("Fix Now"));
-        assert!(html.contains("Waiting on Others"));
+        assert!(html.contains("</span> 2 issues to fix on this machine and example.com</h1>"));
+        assert!(html.contains("Automatic fixes"));
+        assert!(html.contains("Operator action"));
+        assert!(html.contains("Waiting on others"));
+        for absent in ["Fix Now", "quick-copy-btn", "(automatic fixes)", "(all fixes)", "(s)", "data-copy"] {
+            assert!(!html.contains(absent), "{absent}");
+        }
         assert!(html.contains("Check #12"));
         assert!(html.contains("2 fixed"));
         assert!(html.contains("1 new"));
         assert!(html.contains("1 no longer observed"));
-        assert!(html.contains("1 private file(s) were unreadable without root"));
+        assert!(html.contains("1 private file unreadable"));
         assert!(html.contains("Run with sudo to inspect sshd -T."));
         assert!(html.contains("<code>KexAlgorithms mlkem768x25519-sha256</code>"));
-        assert!(html.contains("copy-btn"));
-        assert!(html.contains("Copy agent prompt (automatic fixes)"));
-        assert!(html.contains("Copy agent prompt (all fixes)"));
         assert!(html.contains("Copy agent prompt"));
-        assert!(html.contains("<details class=\"issue-card"));
-        assert!(html.contains("domain-tile domain-ssh"));
-        assert!(html.contains("class=\"issue-quint\""));
+        assert!(html.contains("<details class=\"issue\" id=\"issue-1\">"));
+        assert!(html.contains("icon-ssh"));
+        assert!(html.contains("class=\"issue-action\""));
         assert!(html.contains("id=\"expand-toggle\""));
-        assert!(html.contains("quick-copy-btn"));
-        // 2 FixNow cards get per-issue prompts; WaitingOnOthers (known_hosts) does not.
-        assert_eq!(html.matches("<div class=\"issue-prompt").count(), 2);
+        // One prompt per issue to fix and one per section; none for known_hosts.
+        for id in ["prompt-1", "prompt-2", "prompt-auto", "prompt-operator"] {
+            assert_eq!(html.matches(&format!("<pre id=\"{id}\"")).count(), 1, "{id}");
+        }
+        assert_eq!(html.matches("<pre id=\"prompt-").count(), 4);
         assert!(html.contains("pqc diff --from 12 --to &lt;NEW_SNAPSHOT_ID&gt; --profile IMMEDIATE_HYBRID"));
-        assert!(html.contains("Technical Appendix"));
+        assert!(html.contains("Technical appendix"));
         assert!(html.contains("this-machine-ssh-22"));
         assert!(html.contains("KEX_CURVE25519") || html.contains("PQ_SILENT_FALLBACK"));
         assert!(html.contains("<details"));
@@ -1578,6 +1029,10 @@ mod tests {
             },
         );
         assert!(html.contains("INCOMPLETE"));
+        assert!(html.contains("Some checks could not run on this-machine"));
+        assert!(!html.contains("Nothing to fix"));
+        assert!(!html.contains("No problems"));
+        assert!(html.contains("id=\"sec-could-not-check\" open"));
         assert!(html.contains("/etc/ssh/sshd_config: permission denied"));
     }
 
@@ -1630,5 +1085,66 @@ mod tests {
         assert!(html.contains("ops&lt;script&gt;"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("&lt;b&gt;evil&quot;host&#x27;&amp;&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn accepted_issues_move_to_their_own_section_and_leave_prompts() {
+        let snap = sample_snapshot();
+        let a = evaluate(&snap, Policy::embedded(), Profile::ImmediateHybrid);
+        let r = report(&snap, &a);
+        let targets = vec!["this machine".to_string()];
+        let opts = HtmlOptions { snapshot_id: 1, captured_at: 1_796_253_814, targets_label: &targets, ..HtmlOptions::default() };
+
+        // Issue #2 (authorized_keys) is waived, so #1 is the only one to fix.
+        let waived = &r.issues[1];
+        assert!(waived.title.contains("authorized_keys"));
+        let mut gate = disposition(&a, &[], 1_796_253_814, false);
+        gate.open.retain(|k| !waived.findings.contains(k));
+        gate.accepted = waived.findings.clone();
+        let html = render_html(&snap, &a, &r, &gate, &opts);
+        assert!(html.contains("1 issue to fix on this machine"));
+        assert!(html.contains("<details class=\"issue\" id=\"issue-1\" open>"));
+        let section = &html[html.find("id=\"sec-accepted\"").expect("accepted section")..];
+        assert!(section.contains("id=\"issue-2\""), "keeps its number");
+        assert!(!html.contains("id=\"sec-operator\""));
+        assert_eq!(html.matches("<pre id=\"prompt-").count(), 2);
+        for p in html.split("<pre id=\"prompt-").skip(1) {
+            assert!(!p[..p.find("</pre>").unwrap()].contains("/x/authorized_keys"));
+        }
+
+        // One expired waiver puts the whole issue back on the list.
+        gate.expired = vec![gate.accepted.pop().unwrap()];
+        let html = render_html(&snap, &a, &r, &gate, &opts);
+        assert!(!html.contains("id=\"sec-accepted\""));
+        assert!(html.contains("id=\"sec-operator\""));
+        assert!(html.contains("2 issues to fix on this machine"));
+    }
+
+    #[test]
+    fn caution_precedes_steps() {
+        let snap = sample_snapshot();
+        let a = evaluate(&snap, Policy::embedded(), Profile::ImmediateHybrid);
+        let r = report(&snap, &a);
+        let kex = &r.issues[0];
+        let caution = kex.caution.as_deref().expect("SSH key exchange has a caution");
+
+        let mut row = String::new();
+        write_issue(&mut row, 1, kex, None, false, false);
+        assert!(row.find(caution).unwrap() < row.find("<h4>Steps</h4>").unwrap());
+        assert!(row.find("<h4>Steps</h4>").unwrap() < row.find("<h4>Found</h4>").unwrap());
+
+        let prompt = issue_prompt(kex, Profile::ImmediateHybrid, None);
+        assert!(prompt.find(caution).unwrap() < prompt.find("Steps:").unwrap());
+    }
+
+    #[test]
+    fn fenced_step_is_one_copyable_escaped_block() {
+        let mut o = String::new();
+        write_step(&mut o, "Add to `~/.ssh/config`:\n```\nHost *\n  Name <script>alert(1)</script>\n```");
+        assert_eq!(
+            o,
+            "Add to <code>~/.ssh/config</code>:<div class=\"cmd\"><pre><code>Host *\n  Name &lt;script&gt;alert(1)&lt;/script&gt;</code></pre>\
+             <button type=\"button\" class=\"copy\">Copy</button></div>"
+        );
     }
 }

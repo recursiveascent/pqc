@@ -6,7 +6,7 @@
 use pqc_core::evidence::Snapshot;
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
-use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, render_html, report, severity_word};
+use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, plural, render_html, report, severity_word, step_lines};
 use pqc_core::scope::{Inventory, ScopeError};
 use pqc_core::store::{DecisionInput, Store, StoreError};
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
@@ -670,8 +670,8 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
     let sections = [
         (Section::Automatic, "AUTOMATIC FIXES", "local upgrades and config changes — no key distribution or migration", "Fix"),
         (Section::OperatorAction, "REQUIRES OPERATOR ACTION", "key rotation, distribution, or data migration", "Fix"),
-        (Section::WaitingOnOthers, "WAITING ON OTHERS", "", "What you can do"),
         (Section::CheckManually, "CHECK", "", "What to do"),
+        (Section::WaitingOnOthers, "WAITING ON OTHERS", "", "What you can do"),
     ];
     let mut n = 0;
     for (sec, heading, subtitle, fix_label) in sections {
@@ -695,14 +695,22 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
             for d in &i.details {
                 let _ = writeln!(o, "       {d}");
             }
+            if let Some(c) = &i.caution {
+                let _ = writeln!(o, "     Before you start: {c}");
+            }
             let _ = writeln!(o, "     {fix_label}:");
-            for f in &i.fix {
-                let _ = writeln!(o, "       - {f}");
+            for step in &i.fix {
+                for (k, line) in step_lines(step).iter().enumerate() {
+                    let _ = writeln!(o, "       {} {line}", if k == 0 { "-" } else { " " });
+                }
             }
         }
     }
     if n == 0 {
-        let _ = writeln!(o, "\nNo problems found under this profile.");
+        let _ = writeln!(o, "\n{}", match gate.status {
+            GateStatus::Partial => "Some required checks could not run, so this is not an all-clear.",
+            GateStatus::Pass | GateStatus::Fail => "No problems found under this profile.",
+        });
     }
     if !r.unchecked.is_empty() || r.unreadable > 0 {
         let _ = writeln!(o, "\n{}", bold("COULD NOT CHECK"));
@@ -713,7 +721,7 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
             let _ = writeln!(o, "       - …and {} more", r.unchecked.len() - 15);
         }
         if r.unreadable > 0 {
-            let _ = writeln!(o, "       - {} private file(s) were unreadable without root (run `sudo pqc`)", r.unreadable);
+            let _ = writeln!(o, "       - {} unreadable without root (run `sudo pqc`)", plural(r.unreadable, "private file", "private files"));
         }
     }
     for note in notes {
@@ -748,9 +756,10 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
     };
     let _ = writeln!(
         o,
-        "\n{} {result}: {auto_n} automatic fix(es), {op_n} requiring operator action{waiting_note}. {} item(s) already OK or acceptable for now.",
+        "\n{} {result}: {}, {op_n} requiring operator action{waiting_note}. {} already OK or acceptable for now.",
         bold("Result:"),
-        r.ok,
+        plural(auto_n, "automatic fix", "automatic fixes"),
+        plural(r.ok, "item", "items"),
     );
     let _ = writeln!(o, "Saved as check #{id}. JSON for scripts and agents: `pqc --json`.");
     let checked_label = checked.join(", ");
@@ -1100,7 +1109,7 @@ mod tests {
         let r_fail = report(&s_fail.snapshot, &a_fail);
         let out_fail = render(&r_fail, &g_fail, None, &[], Profile::ImmediateHybrid, &[], id_fail, 1_796_250_000);
         assert!(out_fail.contains("REQUIRES OPERATOR ACTION (1)"));
-        assert!(out_fail.contains("0 automatic fix(es), 1 requiring operator action"));
+        assert!(out_fail.contains("0 automatic fixes, 1 requiring operator action"));
         assert!(out_fail.contains("AGENT PROMPT"));
         assert!(out_fail.contains("pqc prompt <N>"));
         assert!(out_fail.contains("Remediate this post-quantum cryptography issue"));
@@ -1190,7 +1199,7 @@ mod tests {
         let rendered = render(&r, &g, None, &[], Profile::ImmediateHybrid, &[], id, 1_796_250_000);
         assert!(rendered.contains("AUTOMATIC FIXES (1)"));
         assert!(rendered.contains("REQUIRES OPERATOR ACTION (1)"));
-        assert!(rendered.contains("1 automatic fix(es), 1 requiring operator action"));
+        assert!(rendered.contains("1 automatic fix, 1 requiring operator action"));
         assert!(rendered.contains("pqc prompt --auto"));
         assert!(rendered.find("Tailscale").unwrap() < rendered.find("/x/authorized_keys").unwrap());
 
@@ -1231,5 +1240,16 @@ mod tests {
         }
         let (_, bad) = run(&["--version".into(), "extra".into()]);
         assert_eq!(bad.err().expect("extra arg rejected").code, "USAGE");
+    }
+
+    #[test]
+    fn incomplete_check_is_never_an_all_clear() {
+        let empty = Report { issues: vec![], unchecked: vec!["/x: timed out".into()], unreadable: 1, ok: 1 };
+        let mut gate = Gate { status: GateStatus::Partial, as_of: 0, open: vec![], accepted: vec![], expired: vec![], external: vec![], strict: false };
+        let text = |g: &Gate| render(&empty, g, None, &[], Profile::ImmediateHybrid, &[], 1, 0);
+        assert!(!text(&gate).contains("No problems found"));
+        assert!(text(&gate).contains("1 private file unreadable"));
+        gate.status = GateStatus::Pass;
+        assert!(text(&gate).contains("No problems found"));
     }
 }
