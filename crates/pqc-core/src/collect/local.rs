@@ -845,7 +845,7 @@ fn openvpn(c: &mut Ctx, path: &Path) {
         }
     }
     if let Some((n, cp)) = cert_path
-        && let Ok(mut b) = fs::read(&cp)
+        && let Ok(mut b) = read_verified(&cp)
     {
         let lloc = format!("{loc}:{n}");
         certificates(c, &fctx, &lloc, &b, Role::TlsLeaf, Binding::Configured, None);

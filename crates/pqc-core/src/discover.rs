@@ -583,7 +583,7 @@ pub fn this_machine(state: &Path) -> Discovery {
         let id = if ip.is_loopback() {
             format!("{LOCAL_ID}-{kind}-{}", addr.port())
         } else {
-            format!("{LOCAL_ID}-{kind}-{}", target_id(&ip.to_string(), addr.port()))
+            target_id(&format!("{LOCAL_ID}-{kind}-{ip}"), addr.port())
         };
         // IPv4 and IPv6 wildcards on one port are one service, reached once.
         if !d.targets.iter().any(|t| t.id == id) {
