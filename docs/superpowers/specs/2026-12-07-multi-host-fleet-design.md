@@ -12,11 +12,12 @@
 Today, `pqc` audits a single local machine (plus credential-free network handshakes against explicitly named endpoints) and stores snapshots keyed to a hardcoded `LOCAL_ID = "this-machine"`. Operators managing multiple machines (typically 3–20 heterogeneous macOS and Linux servers/workstations, often assisted by a coding agent) must manually log into each host, download a matching binary, run `pqc`, and reconcile separate reports by hand — losing cross-host visibility such as which servers accept a weak SSH key or pin a fleet host's key.
 
 ### Goals
-1. **Single-binary, batteries-included fleet workflow:** Let a solo or small-team admin run `pqc fleet scan` from one workstation to audit remote macOS/Linux hosts (across `x86_64` and `aarch64`) and produce a collated multi-host report.
-2. **First-class repeat lifecycle (`scan → assess → remediate → re-scan → repeat`):** Append-only per-host snapshots, single-host incremental rescans, host-scoped diffs that survive offline laptops and changing listeners, and deterministic verification exit codes for automated agent loops.
-3. **Composable offline/external data plane:** Build the built-in SSH orchestrator strictly on top of a stateless `pqc collect` + validated `pqc fleet import` boundary so air-gapped, Ansible, SSM, and sleeping-laptop workflows use the exact same pipeline.
-4. **Zero-preinstall remote execution with post-quantum supply-chain verification:** Automatically resolve and stream a matching static binary over SSH stdin when needed, verified against an offline **ML-DSA-87** release signing key compiled into `pqc`.
-5. **Cross-host intelligence & safe agent handoff in v1:** Deliver `shared_keys` joins, `known_hosts` joins (active `ProvedPossession` + retired-key history), and prompt-injection-safe `fleet packet`s with host-scoped verification.
+1. **Real hostnames everywhere (retire `this-machine`):** Capture and normalize the OS hostname for both local single-machine runs (`pqc` / `pqc check` / `pqc collect`) and fleet hosts, replacing hardcoded `LOCAL_ID = "this-machine"` in target IDs, reports, HTML headers, prompts, and packets.
+2. **Single-binary, batteries-included fleet workflow:** Let a solo or small-team admin run `pqc fleet scan` from one workstation to audit remote macOS/Linux hosts (across `x86_64` and `aarch64`) and produce a collated multi-host report.
+3. **First-class repeat lifecycle (`scan → assess → remediate → re-scan → repeat`):** Append-only per-host snapshots, single-host incremental rescans, host-scoped diffs that survive offline laptops and changing listeners, and deterministic verification exit codes for automated agent loops.
+4. **Composable offline/external data plane:** Build the built-in SSH orchestrator strictly on top of a stateless `pqc collect` + validated `pqc fleet import` boundary so air-gapped, Ansible, SSM, and sleeping-laptop workflows use the exact same pipeline.
+5. **Zero-preinstall remote execution with post-quantum supply-chain verification:** Automatically resolve and stream a matching static binary over SSH stdin when needed, verified against an offline **ML-DSA-87** release signing key compiled into `pqc`.
+6. **Cross-host intelligence & safe agent handoff in v1:** Deliver `shared_keys` joins, `known_hosts` joins (active `ProvedPossession` + retired-key history), and prompt-injection-safe `fleet packet`s with host-scoped verification.
 
 ### Updated Product & Trust Contract
 `README.md` currently states that `pqc` *"does not log in to hosts or run commands over SSH."* This spec revises that contract explicitly:
@@ -82,9 +83,10 @@ Global flags (`--db PATH`, `--format json`) remain **before** the subcommand, ma
 
 | Command | Purpose | Output |
 |---|---|---|
-| `pqc collect` | Stateless local inspection only (no DB, no disk writes). | Canonical `CollectBundle` JSON on `stdout`; progress/errors on `stderr`. Exits `0` even when findings exist (non-zero only on runtime failure). |
+| `pqc [check] [HOST[:PORT] ...] [--host NAME] ...` | Existing local check command, updated to identify the local machine by its normalized OS hostname (overridable with `--host NAME`) instead of hardcoded `this-machine`. | Existing text/JSON/HTML contract, labeled with the machine's hostname. |
+| `pqc collect [--host NAME]` | Stateless local inspection only (no DB, no disk writes). Captures the machine's normalized OS hostname in `host_facts.hostname` (overridable with `--host NAME`). | Canonical `CollectBundle` JSON on `stdout`; progress/errors on `stderr`. Exits `0` even when findings exist (non-zero only on runtime failure). |
 | `pqc fleet discover [--json]` | Offline discovery of literal `Host` aliases in `~/.ssh/config` (skipping `*`/`?` wildcards) and peers from `tailscale status --json`. Contacts zero remote hosts. | Plain text on TTY, canonical JSON with `--json` or non-TTY. |
-| `pqc fleet add NAME [SSH_TARGET] [--probe-only] [--endpoint URI ...] [--sudo] [--remote-bin PATH] [--local]` | Registers and explicitly authorizes a host in `fleet_host`. `NAME` must pass host-ID rules (1–32 chars, no `--` or trailing `-`, not `this-machine*` or `fleet*`). If `SSH_TARGET` is omitted for SSH mode, defaults to `NAME`. `--endpoint` requires explicit transport URI syntax: `ssh://HOST[:PORT]` (default `22`) or `tls://HOST[:PORT][?sni=NAME]` (default `443`; bare `HOST[:PORT]` is rejected with exit `2` `INVALID_ENDPOINT`). `--local` registers the controller itself. | Canonical JSON envelope. |
+| `pqc fleet add [NAME] [SSH_TARGET] [--probe-only] [--endpoint URI ...] [--sudo] [--remote-bin PATH] [--local]` | Registers and explicitly authorizes a host in `fleet_host`. `NAME` must pass host-ID rules (1–32 chars, no `--` or trailing `-`, not `this-machine*`). For `--local`, `NAME` may be omitted and defaults to the controller's captured normalized hostname (sharing target IDs seamlessly with standalone `pqc`). If `SSH_TARGET` is omitted for SSH mode, defaults to `NAME`. `--endpoint` requires explicit transport URI syntax: `ssh://HOST[:PORT]` (default `22`) or `tls://HOST[:PORT][?sni=NAME]` (default `443`; bare `HOST[:PORT]` is rejected with exit `2` `INVALID_ENDPOINT`). | Canonical JSON envelope. |
 | `pqc fleet remove NAME` | Marks `fleet_host.active = 0` (retains historical snapshots and decisions). | Canonical JSON envelope. |
 | `pqc fleet list [--all] [--json]` | Lists active (or `--all`) rostered hosts, last scan age, vantage, and last error. | Text on TTY, JSON with `--json` or non-TTY. |
 | `pqc fleet scan [NAME ...] [--sudo] [--remote-bin PATH] [--bin-dir DIR] [--no-stage] [--no-probe] [--probe-only] [--local] [--jobs N] [--profile P] [--strict] [--max-age DUR] [--expect-resolved KEY] [--html FILE] [--json]` | Scans named rostered hosts (or all active rostered hosts). Unrostered names fail with exit `2` (`UNKNOWN_HOST`); run `fleet add` first to authorize them. `--local` also includes the controller machine (auto-registering a `mode='local'` roster entry under its sanitized hostname if none exists). Runs SSH `pqc collect` (for `ssh` hosts), local `collect` (for `local` hosts), and controller-side active SSH/TLS probes (unless `--no-probe`, and always for `probe_only` hosts). `--probe-only` refreshes only the controller `probe` vantage for named hosts (valid on any host mode that has probe endpoints, including `mode='import'`, without opening SSH). Active `mode='import'` hosts are **never** contacted over SSH during a full fleet scan: any explicit `--endpoint` probes refresh if `--no-probe` is unset, and their latest imported snapshot is checked for freshness (`<= --max-age`) in the fleet gate; naming an `import` host explicitly on `fleet scan NAME` without `--probe-only` returns exit `2` (`IMPORT_HOST_NOT_SCANNABLE`, pointing to `pqc fleet import` or `--probe-only`). Commits per-host snapshots, evaluates centrally, and renders the fleet summary. | Text on TTY, JSON with `--json` or non-TTY; `--html FILE` writes standalone fleet HTML. |
@@ -128,6 +130,7 @@ Existing exit code semantics (`0`, `2`, `3`, `4`, `5`, `6`) are preserved:
     "collector_version": "0.3.0",
     "captured_at": 1796600000,
     "host_facts": {
+      "hostname": "web1",
       "os": "linux",
       "arch": "aarch64",
       "is_root": true,
@@ -172,14 +175,15 @@ Existing exit code semantics (`0`, `2`, `3`, `4`, `5`, `6`) are preserved:
 ```
 
 ### Key Wire Invariants
-1. **No target IDs, inventories, plans, or verdicts:** The remote host cannot choose target IDs, authorize controller probes, or claim a passing verdict. Observations belong either to the host (`listener_index: null`) or to a validated index into `listeners[]` (which the controller maps to `fleet--<host_id>--<transport>-<port>-<6hex>`).
+1. **No target IDs, inventories, plans, or verdicts:** The remote host cannot choose target IDs, authorize controller probes, or claim a passing verdict. Observations belong either to the host (`listener_index: null`) or to a validated index into `listeners[]` (which the controller maps to `<host_id>--<transport>-<port>-<6hex>`). On import, `host_facts.hostname` is recorded as validated host metadata, while the controller's rostered `host_id` always governs target IDs and DB ownership so a hostile host cannot spoof another rostered host by changing its hostname.
 2. **Closed provenance (`ObservationSource`), `key_material`, `service_bindings`, and exact `Facts::Offer` normalization:**
    - `ObservationSource` closed enum (`OPENSSH_SERVER`, `OPENSSH_CLIENT`, `X509_STORE`, `X509_FILE`, `WEB_NGINX`, `WEB_CADDY`, `WEB_HAPROXY`, `WEB_APACHE`, `WEB_ENVOY`, `DB_POSTGRES`, `DB_REDIS`, `VPN_WIREGUARD`, `VPN_OPENVPN`, `VPN_STRONGSWAN`, `VPN_TAILSCALE`, `AGE_SOPS`, `GIT_SIGNING`, `OPENPGP`, `LISTENER_PROBE`) eliminates `report.rs:326`'s dependence on `Target.local.openvpn`.
    - `key_material`: optional closed enum (`"PRIVATE_KEY_CONTAINER" | "PUBLIC_ONLY_REFERENCE"`, `null` for non-key observations) populated by `collect/local.rs` so standalone `.pub` files and inline `user.signingkey` public keys are never mistaken for private-key holders in `shared_keys`.
    - `service_bindings`: typed list associating local configs (`source`, `port`, optional `sni`, `default_server`, `ambiguous`) with `listeners[]` (populated in Stage 1 for `sshd -T` `port` directives and unambiguous single-policy TLS server configs; marked `ambiguous: true` whenever multiple configs/vhosts share a socket without a unique SNI/bind resolution).
    - **Per-algorithm server `Facts::Offer` preservation:** `pqc collect` preserves the existing collector's exact `Facts::Offer` representation (one observation per configured server algorithm with `selected: Some(alg)`, `outcome: Outcome::Configured`) so central `evaluate()` scores imported server KEX/signature offers identically to local scans without silent omissions.
 3. **In-memory `sshd -T` and `ssh -G` capture:** `discover.rs` and `collect/local.rs` stop writing `sshd-T.txt` / `ssh-G.txt` into the state directory during both local `check` and `collect`. Instead, captured stdout is parsed in memory under fixed logical locators (`sshd://effective-config` and `ssh://effective-client-config`). Context hashes stay identical across every repeated scan regardless of `--db` or temp directories. *(Existing explicit inventory files specifying `local.sshd_t` / `local.ssh_g` file paths continue to work unchanged.)*
-4. **Closed `HostFacts` enums:**
+4. **Closed `HostFacts` enums & normalized `hostname`:**
+   - `hostname`: machine's short OS hostname (from `gethostname` / `hostname`, split at the first `.` if FQDN), lowercased, non-`[a-z0-9-]` replaced with `-`, consecutive hyphens collapsed to `-`, leading/trailing `-` trimmed, truncated to 32 chars (always obeying `^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$`), falling back to `"local-host"` if empty after normalization. Overridable via `--host NAME` on `pqc [check]` and `pqc collect`. Validated strictly on import.
    - `os`: `"linux" | "macos" | "freebsd" | "openbsd" | "windows" | "other"`
    - `arch`: `"x86_64" | "aarch64" | "other"`
    - `init_system`: `"systemd" | "launchd" | "openrc" | "bsd_rc" | "unknown"`
@@ -235,14 +239,16 @@ CREATE UNIQUE INDEX host_snapshot_import_dedup
 Add `Mode::Imported` to `scope::Mode`. When committing an imported `CollectBundle`, the controller synthesizes an `Inventory` whose targets have `modes: [Mode::Imported]` (and `local: None`, `endpoint: None` or validated listener metadata only).
 - `scope::plan()` only schedules `Mode::Local` and `Mode::Active` targets; passing an imported inventory digest to `pqc scan --inventory @HASH` fails cleanly with `SCOPE_DENIED` (exit `2`).
 
-### Target ID Qualification & Waiver Isolation
-- **Strict host-ID namespace:** Fleet host IDs must match `^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$` (1–32 chars, lowercase alphanumeric and single non-trailing hyphens only — **never** `--`), and must not equal `"this-machine"`, start with `"this-machine-"`, or equal `"fleet"` / start with `"fleet-"`.
-- **Disjoint generated target IDs:** Because `--` is forbidden in host IDs, generated fleet target IDs can never collide with another host's ID or with single-host `this-machine*` targets, and stay strictly within `valid_id()`'s 63-character limit without lossy truncation:
-  - Host local target: `fleet--<host_id>--local` (max 46 chars).
-  - Host local listener target: `fleet--<host_id>--<transport>-<port>-<6hex>` where `<6hex>` is the first 6 hex chars of `hash("pqc/listener-target/v1", &(host_id, transport, ip, port))` (max 57 chars; distinguishes multiple IPs on the same port).
-  - Controller active-probe target (`vantage = 'probe'`): `fleet--<host_id>--p-<transport>-<port>-<6hex>` where `<6hex>` is the first 6 hex chars of `hash("pqc/probe-target/v1", &(host_id, transport, host, port, sni))` (max 59 chars; distinguishes multiple same-transport endpoints sharing a port).
-- **Collision guard on commit:** Before upserting targets in SQLite, verify that no generated target ID collides with an existing target owned by a different `host_id` (if a 6-hex suffix ever collided within the same host, fail explicitly with `TARGET_ID_COLLISION` rather than silently overwriting).
-- Because `policy.rs:178` hashes `&o.target` into every `finding_key`, risk decisions (`pqc decision`) on `lab-01` can **never** leak onto `prod-01` or `this-machine`.
+### Target ID Qualification, Local Hostname Identity & Waiver Isolation
+- **Strict host-ID namespace (shared by local runs and fleet hosts):** Both local normalized hostnames and fleet host IDs must match `^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$` (1–32 chars, lowercase alphanumeric and single non-trailing hyphens only — **never** `--`), and must not equal `"this-machine"` or start with `"this-machine-"`.
+- **Unified disjoint target IDs:** Because `--` is forbidden in host IDs, local targets, local listener targets, and controller probe targets are **100% disjoint by construction** across every host without ugly prefixes or lossy truncation (all strictly ≤ 56 chars, well inside `valid_id()`'s 63-char limit):
+  - Host local target (both standalone `pqc` and `pqc fleet`): `<host_id>` (zero `--`, max 32 chars — e.g., `paul-mbp`, `web1`).
+  - Host local listener target (both standalone `pqc` and `pqc fleet`): `<host_id>--<transport>-<port>-<6hex>` where `<6hex>` is the first 6 hex chars of `hash("pqc/listener-target/v1", &(host_id, transport, ip, port))` (contains `--`, max 50 chars — e.g., `web1--ssh-22-a1b2c3`; distinguishes multiple IPs on the same port).
+  - Controller active-probe target (`vantage = 'probe'`): `<host_id>--probe-<transport>-<port>-<6hex>` where `<6hex>` is the first 6 hex chars of `hash("pqc/probe-target/v1", &(host_id, transport, host, port, sni))` (contains `--probe-`, max 56 chars — e.g., `web1--probe-ssh-22-d4e5f6`; distinguishes multiple same-transport endpoints sharing a port).
+  - Ad-hoc single-host `pqc HOST` probes (`discover.rs:645`) keep `<sanitized-host>-<port>-<8hex>`.
+- **Seamless local-to-fleet continuity & legacy compatibility:** Running standalone `pqc` on `paul-mbp` produces target ID `paul-mbp` (retiring `LOCAL_ID = "this-machine"`), so registering the controller with `pqc fleet add --local` shares the exact same target IDs and finding keys. Pre-upgrade snapshots in existing SQLite DBs with `target_id = 'this-machine'` remain readable (`show`, `report --snapshot N`, `diff --from N --to M`), while the next local scan starts a clean hostname-keyed baseline.
+- **Collision guard on commit:** Before upserting targets in SQLite, verify that no generated target ID collides with an existing target owned by a different `host_id` or incompatible target kind (if a collision ever occurs, fail explicitly with `TARGET_ID_COLLISION` rather than silently overwriting).
+- Because `policy.rs:178` hashes `&o.target` into every `finding_key`, risk decisions (`pqc decision`) on `lab-01` can **never** leak onto `prod-01` or `paul-mbp`.
 
 ### How Repeated Scans, Partial Runs & Diffs Work
 1. **Live scan (`pqc fleet scan`):** Each scan generates a fresh controller-side timestamp `now` and unique `request_id = "fleet-scan:<run_id>:<host_id>:<vantage>"`. Even if nothing changed on `web1`, re-scanning appends a fresh snapshot so `web1`'s age resets and its compliance stays current.
@@ -250,7 +256,7 @@ Add `Mode::Imported` to `scope::Mode`. When committing an imported `CollectBundl
 3. **Incremental single-host rescan:** `pqc fleet scan web1` touches only `web1`. Other hosts keep their latest snapshots untouched.
 4. **Host-scoped diffs (`pqc diff --host web1`):** Queries `host_snapshot_latest` per vantage (`--vantage all` default, or explicit `local`/`probe`) instead of `Store::previous()`'s exact target-set match. Opening/closing a port or having another host offline never breaks `web1`'s diff. When `local` and `probe` are both present, each vantage diffs against its own prior snapshot and tags output entries with `vantage`; if the latest scan attempt for a vantage failed (`host_attempt.error IS NOT NULL` with `attempted_at` newer than that vantage's latest snapshot), prior findings from that vantage are reported as `unobserved` rather than silently dropped.
 5. **Unreachable hosts:** If `nas` fails during `pqc fleet scan`, no snapshot is inserted for the failed vantage. `host_attempt` records `attempted_at` and `error`, `nas`'s previous snapshot remains visible (tagged with its age and error), and the scan exits `4`.
-6. **Isolation from unscoped single-host commands:** Unscoped `pqc report`, `pqc prompt`, and `pqc show history` filter out snapshots present in `host_snapshot` (except `mode='local'` only when explicitly requested via `pqc fleet`), preserving existing single-machine behavior.
+6. **Isolation from unscoped single-host commands:** Unscoped `pqc report`, `pqc prompt`, and `pqc show history` exclude snapshots belonging to remote fleet hosts (`host_snapshot` rows whose `fleet_host.mode != 'local'`), so running `pqc report` always targets the local machine's latest snapshot while `pqc fleet report` collates the whole fleet.
 
 ---
 
@@ -355,7 +361,7 @@ Note: intentionally **no `exec`** before `"$d/pqc"`, so the shell `EXIT` trap al
 ## 8. Fleet Reporting, Cross-Host Joins & Hardened `fleet packet` v2
 
 ### Host-Aware `report.rs` Refactor
-1. Replace compile-time `cfg!(target_os)` and `std::env::var("HOME")` / `/etc/ssh/crypto.conf` reads inside `report.rs` with an explicit `&HostFacts` argument (defaulting to `HostFacts::local()` for existing single-host `check`/`report`). A macOS controller now emits `systemctl reload sshd` for Linux hosts and `launchctl` for macOS hosts.
+1. Replace compile-time `cfg!(target_os)`, hardcoded `"this machine"` labels (`host_label()`), and `std::env::var("HOME")` / `/etc/ssh/crypto.conf` reads inside `report.rs` with an explicit `&HostFacts` argument (defaulting to `HostFacts::local()` with the captured OS hostname for single-host `check`/`report`). Reports, HTML headers, prompts, and `unchecked` lines now display the machine's actual hostname (e.g., `paul-mbp` or `web1`) instead of `"this machine"`, and a macOS controller emits `systemctl reload sshd` for Linux hosts and `launchctl` for macOS hosts.
 2. Key issue aggregation by `(host_id, Kind)` so identical paths like `/root/.ssh/authorized_keys` never merge line numbers across different machines.
 3. For the top-level **fleet worklist**, collapse per-host `Issue`s across hosts **only when `(Kind_variant, title, fix_steps)` are byte-identical**. Any issue with host-specific line numbers or OS-specific commands stays cleanly separated per host (or nested under a fleet card with per-host details).
 4. Assign every fleet issue a **cardinality- and host-membership-independent persistent ID** via an exhaustive `match` on `report::Kind` (so any future `Kind` variant must explicitly declare its stability class at compile time, and 2-host → 1-host transitions never change an issue ID):
@@ -418,7 +424,7 @@ Extend `packet::Packet` to `v: 2` for fleet findings (keeping `v: 1` unchanged f
   "v": 2,
   "template": "ssh-user-key-rotation.v1",
   "target": {
-    "id": "fleet--web1--local",
+    "id": "web1",
     "fleet_host": "web1",
     "vantage": "local",
     "host": "web1.example.org",
@@ -490,11 +496,11 @@ Extend `packet::Packet` to `v: 2` for fleet findings (keeping `v: 1` unchanged f
 
 Implementation proceeds in four sequential, independently reviewable stages:
 
-1. **Stage 1 — Collection & Validation Foundation:**
-   - In-memory `sshd -T` / `ssh -G` logical locators, `HostFacts`, `ObservationSource`, `KeyMaterial` (`PRIVATE_KEY_CONTAINER` vs `PUBLIC_ONLY_REFERENCE`), typed `service_bindings` (for `sshd -T` and unambiguous single-policy TLS server configs), `Mode::Imported`, `policy::valid_algorithm_id()` + `IGNORE` panic fix, `SoftwareProduct`/`SoftwareProvenance` closed enums, `O_NOFOLLOW` locking, `CollectBundle` (`bundle.rs`), and `pqc collect`.
-   - *Exit criteria:* Existing test suite passes; hostile-bundle unit suite passes; behavioral round-trip tests prove weak configured `sshd -T` server KEX and existing `Facts::Software` (`OPENSSH`, `DEBIAN`, `TAILSCALE`, `TAILSCALE_CLASSICAL_PEERS`) survive `collect → validate → import → evaluate → report`; `pqc collect` produces valid canonical JSON without touching disk.
+1. **Stage 1 — Collection, Hostname Identity & Validation Foundation:**
+   - OS hostname capture & normalization (`HostFacts.hostname`, `--host NAME` override, retiring `LOCAL_ID = "this-machine"` in `discover.rs`/`report.rs`/`html.rs` while keeping legacy `this-machine` snapshots readable), unified `<host_id>` / `<host_id>--<transport>-<port>-<6hex>` local target IDs, in-memory `sshd -T` / `ssh -G` logical locators, `ObservationSource`, `KeyMaterial` (`PRIVATE_KEY_CONTAINER` vs `PUBLIC_ONLY_REFERENCE`), typed `service_bindings` (for `sshd -T` and unambiguous single-policy TLS server configs), `Mode::Imported`, `policy::valid_algorithm_id()` + `IGNORE` panic fix, `SoftwareProduct`/`SoftwareProvenance` closed enums, `O_NOFOLLOW` locking, `CollectBundle` (`bundle.rs`), and `pqc collect`.
+   - *Exit criteria:* Existing test suite updated for hostname identity passes; hostname normalization & legacy `this-machine` read tests pass; hostile-bundle unit suite passes; behavioral round-trip tests prove weak configured `sshd -T` server KEX and existing `Facts::Software` (`OPENSSH`, `DEBIAN`, `TAILSCALE`, `TAILSCALE_CLASSICAL_PEERS`) survive `collect → validate → import → evaluate → report`; `pqc collect` produces valid canonical JSON without touching disk.
 2. **Stage 2 — Fleet Storage & Repeat Lifecycle:**
-   - `0002_fleet.sql`, disjoint target ID namespace (`fleet--<host>--*`), `fleet add/remove/list/import` (including `import --expect-resolved`), `pqc diff --host --vantage`, `PerIpPacer`, and cross-host waiver isolation tests.
+   - `0002_fleet.sql`, disjoint fleet probe target ID namespace (`<host_id>--probe-*`) + DB target-ownership collision guard, `fleet add/remove/list/import` (including `import --expect-resolved`), `pqc diff --host --vantage`, `PerIpPacer`, and cross-host waiver isolation tests.
    - *Exit criteria:* Multi-run `import → remediate → import → diff` passes across partial/offline hosts; two-vantage storage and `diff --vantage` behavior pass using controller-side storage fixtures; unscoped local commands remain unchanged.
 3. **Stage 3 — Remote SSH Transport & Signed Releases (depends on Stage 1 `service_bindings`):**
    - `verify_release.rs` (framed empty-context ML-DSA-87 via `aws-lc-rs`) + offline signing helper, static musl targets in `.github/workflows/release.yml`, `fleet discover`, `fleet_ssh.rs`, `pqc fleet scan` (with `--probe-only`, `--expect-resolved`, `--profile`, hybrid live probe acquisition, and `service_bindings`-gated `VANTAGE_DISAGREEMENT`).
