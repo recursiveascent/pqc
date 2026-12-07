@@ -84,9 +84,10 @@ pub struct DecisionInput {
     pub rationale: String,
 }
 
-/// Selects snapshots that are not a remote host's.
+/// Selects snapshots taken on this machine: neither a remote host's, nor of
+/// this machine's endpoints as seen over the network.
 const LOCAL_ONLY: &str = "id NOT IN (SELECT hs.snapshot_id FROM host_snapshot hs JOIN fleet_host h ON h.id = hs.host_id
-                                     WHERE h.mode <> 'local')";
+                                     WHERE h.mode <> 'local' OR hs.vantage = 'probe')";
 
 fn j(v: &impl Serialize) -> String {
     String::from_utf8(canonical(v)).expect("canonical JSON is UTF-8")
@@ -295,7 +296,7 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// `history` without other machines' snapshots.
+    /// `history` without other machines' snapshots, or probes of this one.
     pub fn local_only_history(&self) -> R<Vec<HistoryEntry>> {
         self.history_where(LOCAL_ONLY)
     }
@@ -304,7 +305,7 @@ impl Store {
         self.targets_where("TRUE")
     }
 
-    /// `targets` without those only seen in other machines' snapshots.
+    /// `targets` without those only seen in snapshots `local_only_history` omits.
     pub fn local_targets(&self) -> R<Vec<Target>> {
         self.targets_where(&format!(
             "id IN (SELECT t.value FROM (SELECT plan FROM snapshot WHERE {LOCAL_ONLY}) s, json_each(s.plan, '$.targets') t)"

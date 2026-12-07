@@ -3,20 +3,26 @@
 //! report; otherwise (or with `--json`) one versioned JSON response on
 //! stdout. Progress and diagnostics go to stderr.
 
+mod fleet_ssh;
+
+use fleet_ssh::{Collected, HostError, Note, Probe, SshScanConfig};
 use pqc_core::bundle::{MAX_BUNDLE_BYTES, collect_local_bundle, validate_and_materialize_bundle};
-use pqc_core::evidence::Snapshot;
-use pqc_core::fleet::{DEFAULT_MAX_AGE, DiffVantage, FleetHost, HostMode, Vantage, evaluate_expect_resolved, host_diff};
+use pqc_core::evidence::{ArchKind, HostFacts, InitSystem, OsKind, Reason, ServiceBinding, Snapshot};
+use pqc_core::fleet::{DEFAULT_MAX_AGE, DiffVantage, ExpectResolvedOutcome, FleetHost, HostMode, Vantage, evaluate_expect_resolved, host_diff};
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
 use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, plural, render_html, report, severity_word, step_lines};
 use pqc_core::scope::{Inventory, ScopeError, parse_endpoint_uri};
 use pqc_core::store::{DecisionInput, Store, StoreError};
+use pqc_core::vantage_drift::check_vantage_disagreement_report;
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SKILL: &str = include_str!("../../../skills/pqc/SKILL.md");
@@ -50,6 +56,10 @@ advanced: pqc [--db PATH] COMMAND
            add [NAME] --local [--endpoint URI ...]    this machine
            remove NAME
            list [--all] [--json]
+           discover [--json]   hosts you could add, from ~/.ssh/config and Tailscale; contacts none of them
+           scan [NAME ...] [--sudo] [--remote-bin PATH] [--bin-dir DIR] [--no-stage] [--no-probe | --probe-only] [--local]
+                [--jobs N] [--max-age 7d] [--profile PROFILE] [--strict] [--expect-resolved HASH] [--html FILE] [--json]
+                logs in to the fleet's SSH hosts to examine them, changing nothing, and probes their endpoints from here
            import --host NAME [FILE|-] [--profile PROFILE] [--strict] [--expect-resolved HASH]
   skill    print the embedded agent skill (skills/pqc/SKILL.md)
   version  print the pqc version (-V, --version)
@@ -121,8 +131,10 @@ struct Args {
     multi: BTreeMap<String, Vec<String>>,
 }
 
-const BOOL_FLAGS: &[&str] =
-    &["--active", "--all", "--auto", "--import", "--json", "--local", "--probe-only", "--public", "--strict", "--sudo"];
+const BOOL_FLAGS: &[&str] = &[
+    "--active", "--all", "--auto", "--import", "--json", "--local", "--no-probe", "--no-stage", "--probe-only", "--public",
+    "--strict", "--sudo",
+];
 /// Flags that may be repeated.
 const MULTI_FLAGS: &[&str] = &["--endpoint"];
 
@@ -511,7 +523,7 @@ fn aliases(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
+fn check_html_path(path: &str, db: &Path) -> Result<(), Fail> {
     let out = Path::new(path);
     // Overwriting the database (or a WAL sidecar) would destroy the history
     // the report was built from.
@@ -523,6 +535,11 @@ fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
     if [db.to_path_buf(), sidecar("-wal"), sidecar("-shm"), sidecar("-journal")].iter().any(|p| aliases(out, p)) {
         return Err(invalid("INVALID_OUTPUT_PATH", "HTML output path must not overwrite the state database"));
     }
+    Ok(())
+}
+
+fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
+    check_html_path(path, db)?;
     fs::write(path, html).map_err(|e| Fail {
         code: "STORAGE_ERROR",
         exit: 5,
@@ -1042,12 +1059,14 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 }
 
 fn fleet(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let usage = || invalid("USAGE", "fleet (add | remove | list | import)");
+    let usage = || invalid("USAGE", "fleet (add | remove | list | discover | scan | import)");
     let (sub, rest) = raw.split_first().ok_or_else(usage)?;
     match sub.as_str() {
         "add" => fleet_add(db, rest),
         "remove" => fleet_remove(db, rest),
         "list" => fleet_list(db, rest),
+        "discover" => fleet_discover(db, rest),
+        "scan" => fleet_scan(db, rest),
         "import" => fleet_import(db, rest),
         _ => Err(usage()),
     }
@@ -1205,14 +1224,576 @@ fn read_bundle(path: &str) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn expect_resolved(a: &Args) -> Result<Option<String>, Fail> {
+    match a.get("--expect-resolved") {
+        Some(k) if !pqc_core::valid_hash(k) => Err(bad_field("--expect-resolved", "expected a finding's 64-digit hash")),
+        k => Ok(k.map(str::to_string)),
+    }
+}
+
+fn fleet_discover(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--json"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "fleet discover takes no positional arguments"));
+    }
+    // Opening a database creates it.
+    let roster = if db.exists() { Store::open(db)?.list_fleet_hosts(true)? } else { vec![] };
+    // A removed host keeps its name, and its history.
+    let mut taken: BTreeSet<String> = roster.iter().map(|h| h.id.clone()).collect();
+    let candidates: Vec<Value> = fleet_ssh::discover_candidates()
+        .into_iter()
+        .map(|c| {
+            let same = roster.iter().filter(|h| h.ssh_target.as_ref().is_some_and(|t| fleet_ssh::same_destination(t, &c.ssh_target)));
+            let known = same.max_by_key(|h| h.active);
+            let name = known.map_or_else(|| fleet_ssh::suggest_name(&c.ssh_target, &taken), |h| h.id.clone());
+            taken.insert(name.clone());
+            json!({"name": name, "ssh_target": c.ssh_target, "source": c.source, "rostered": known.is_some_and(|h| h.active)})
+        })
+        .collect();
+    let human = !a.has("--json") && std::io::stdout().is_terminal();
+    let text = human.then(|| render_candidates(&candidates));
+    Ok(Ok_ { data: json!({"candidates": candidates}), exit: 0, meta: Meta::default(), text })
+}
+
+fn render_candidates(candidates: &[Value]) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    for c in candidates {
+        let source = if c["source"] == "tailscale" { "Tailscale" } else { "~/.ssh/config" };
+        let next = if c["rostered"] == true { "already in the fleet".into() } else { format!("pqc fleet add {} {}", s(&c["name"]), s(&c["ssh_target"])) };
+        let _ = writeln!(o, "{:<40}  {source:<13}  {next}", s(&c["ssh_target"]));
+    }
+    if o.is_empty() {
+        o.push_str("Found no hosts in ~/.ssh/config or Tailscale. Add one with `pqc fleet add NAME`.\n");
+    }
+    o
+}
+
+/// `90`, `90s`, `30m`, `12h`, `7d` or `2w`, in seconds.
+fn parse_duration(s: &str) -> Option<i64> {
+    let (n, unit) = match s.char_indices().next_back()? {
+        (i, c) if c.is_ascii_alphabetic() => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let unit = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        'w' => 604_800,
+        _ => return None,
+    };
+    n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse::<i64>().ok()?.checked_mul(unit))?
+}
+
+/// What a scan was asked to do.
+struct FleetScan {
+    run_id: String,
+    policy: &'static Policy,
+    profile: Profile,
+    strict: bool,
+    max_age: i64,
+    no_probe: bool,
+    probe_only: bool,
+    /// A finding to verify, and where it was seen.
+    expect: Option<(String, Vantage)>,
+    ssh: SshScanConfig,
+}
+
+impl FleetScan {
+    /// Where to examine a host from.
+    fn vantages(&self, h: &FleetHost) -> Vec<Vantage> {
+        let local = !self.probe_only && matches!(h.mode, HostMode::Ssh | HostMode::Local);
+        // There is no other way to examine a probe-only host.
+        let probe = h.mode == HostMode::ProbeOnly || !self.no_probe && has_endpoints(h);
+        [(local, Vantage::Local), (probe, Vantage::Probe)].into_iter().filter(|(on, _)| *on).map(|(_, v)| v).collect()
+    }
+
+    /// What the scan's result depends on: as above, and what was imported.
+    fn judged(&self, h: &FleetHost) -> Vec<Vantage> {
+        let mut v = self.vantages(h);
+        if h.mode == HostMode::Import && !self.probe_only {
+            v.insert(0, Vantage::Local);
+        }
+        v
+    }
+}
+
+fn has_endpoints(h: &FleetHost) -> bool {
+    h.mode == HostMode::Ssh || !h.probe_endpoints.is_empty()
+}
+
+/// The result of examining a host from one vantage.
+struct Visit {
+    vantage: Vantage,
+    /// When it began, so the evidence is at least this new.
+    at: i64,
+    found: Result<Probe, HostError>,
+}
+
+/// The hosts a scan is of, by ID.
+fn scan_hosts(store: &mut Store, a: &Args) -> Result<Vec<FleetHost>, Fail> {
+    let probe_only = a.has("--probe-only");
+    let mut hosts = vec![];
+    for name in &a.pos {
+        let h = store.get_fleet_host(name)?.filter(|h| h.active);
+        let h = h.ok_or_else(|| invalid("UNKNOWN_HOST", format!("{name:?} is not in the fleet; `pqc fleet add` it first")))?;
+        if h.mode == HostMode::Import && !probe_only {
+            let detail = format!("{name} is never logged in to; bring its bundles here with `pqc fleet import`, or use --probe-only");
+            return Err(invalid("IMPORT_HOST_NOT_SCANNABLE", detail));
+        }
+        if probe_only && !has_endpoints(&h) {
+            return Err(invalid("NO_PROBE_ENDPOINTS", format!("{name} has nothing to probe; add it again with --endpoint")));
+        }
+        hosts.push(h);
+    }
+    let roster = store.list_fleet_hosts(false)?;
+    if a.pos.is_empty() {
+        hosts = roster.clone();
+        if probe_only {
+            hosts.retain(has_endpoints);
+        }
+    }
+    if a.has("--local") {
+        hosts.extend(roster.iter().filter(|h| h.mode == HostMode::Local).cloned());
+        if !hosts.iter().any(|h| h.mode == HostMode::Local) {
+            let id = pqc_core::capture_hostname();
+            if store.get_fleet_host(&id)?.is_some_and(|h| h.mode == HostMode::Local) {
+                return Err(invalid("UNKNOWN_HOST", format!("{id} was removed from the fleet; add it again first")));
+            }
+            let h = FleetHost {
+                id,
+                ssh_target: None,
+                mode: HostMode::Local,
+                probe_endpoints: vec![],
+                default_sudo: false,
+                remote_bin: None,
+                active: true,
+                added_at: now(),
+            };
+            store.upsert_fleet_host(&h)?;
+            hosts.push(h);
+        }
+    }
+    if hosts.is_empty() {
+        return Err(invalid("EMPTY_FLEET", "there are no hosts to scan; add one with `pqc fleet add NAME`"));
+    }
+    hosts.sort_by(|x, y| x.id.cmp(&y.id));
+    hosts.dedup_by(|x, y| x.id == y.id);
+    Ok(hosts)
+}
+
+/// Where a finding was last seen on a host.
+fn vantage_of(store: &Store, host: &FleetHost, key: &str, profile: Profile, policy: &Policy) -> Result<Vantage, Fail> {
+    for v in [Vantage::Local, Vantage::Probe] {
+        for m in store.host_snapshots_for_history(&host.id, v)? {
+            let a = evaluate(&store.snapshot(m.snapshot_id)?.snapshot, policy, profile);
+            if a.findings.iter().any(|f| f.key == key) {
+                return Ok(v);
+            }
+        }
+    }
+    Ok(if host.mode == HostMode::ProbeOnly { Vantage::Probe } else { Vantage::Local })
+}
+
+fn fleet_scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &[
+        "--sudo", "--remote-bin", "--bin-dir", "--no-stage", "--no-probe", "--probe-only", "--local", "--jobs", "--profile",
+        "--strict", "--max-age", "--expect-resolved", "--html", "--json",
+    ])?;
+    let policy = Policy::embedded();
+    let profile = a.profile_or_default()?;
+    let (no_probe, probe_only) = (a.has("--no-probe"), a.has("--probe-only"));
+    if probe_only && (no_probe || a.has("--local")) {
+        return Err(bad_field("--probe-only", "--probe-only cannot be combined with --no-probe or --local"));
+    }
+    let jobs = match a.get("--jobs") {
+        None => fleet_ssh::DEFAULT_JOBS,
+        Some(n) => n.parse().ok().filter(|n| (1..=fleet_ssh::MAX_JOBS).contains(n)).ok_or_else(|| {
+            bad_field("--jobs", format!("expected a number from 1 to {}", fleet_ssh::MAX_JOBS))
+        })?,
+    };
+    let max_age = match a.get("--max-age") {
+        None => DEFAULT_MAX_AGE,
+        Some(d) => parse_duration(d).ok_or_else(|| bad_field("--max-age", "expected a time such as 12h or 7d"))?,
+    };
+    let remote_bin = a.get("--remote-bin").map(str::to_string);
+    if remote_bin.as_deref().is_some_and(|p| !valid_remote_bin(p)) {
+        return Err(bad_field("--remote-bin", "expected an absolute path of letters, digits and . _ - +"));
+    }
+    let bin_dir = a.get("--bin-dir").map(PathBuf::from);
+    if bin_dir.as_deref().is_some_and(|d| !d.is_dir()) {
+        return Err(bad_field("--bin-dir", "not a directory"));
+    }
+    let expect = expect_resolved(&a)?;
+    if let Some(path) = a.get("--html") {
+        check_html_path(path, db)?;
+    }
+
+    let mut store = Store::open(db)?;
+    let hosts = scan_hosts(&mut store, &a)?;
+    if expect.is_some() && (hosts.len() != 1 || a.pos.is_empty()) {
+        return Err(bad_field("--expect-resolved", "name the one host to verify"));
+    }
+    let expect = match expect {
+        Some(key) if probe_only => Some((key, Vantage::Probe)),
+        Some(key) => {
+            let v = vantage_of(&store, &hosts[0], &key, profile, policy)?;
+            Some((key, v))
+        }
+        None => None,
+    };
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let cx = FleetScan {
+        run_id: format!("{t}-{}", std::process::id()),
+        policy,
+        profile,
+        strict: a.has("--strict"),
+        max_age,
+        no_probe,
+        probe_only,
+        expect,
+        ssh: SshScanConfig {
+            sudo: a.has("--sudo"),
+            remote_bin,
+            bin_dir,
+            no_stage: a.has("--no-stage"),
+            show_stderr: !a.has("--json") && std::io::stderr().is_terminal(),
+            // Not beside --db, where others may be able to write.
+            cache_dir: state_dir().ok().map(|d| d.join("bin-cache")),
+            ..SshScanConfig::default()
+        },
+    };
+
+    let visits: Vec<(usize, Vantage)> = hosts.iter().enumerate().flat_map(|(i, h)| cx.vantages(h).into_iter().map(move |v| (i, v))).collect();
+    // Examining this machine probes its listeners.
+    let probing = visits.iter().any(|(i, v)| *v == Vantage::Probe || hosts[*i].mode == HostMode::Local);
+    let _lock = if probing { Some(acquire_lock(db)?) } else { None };
+    let results = visit_hosts(&cx, &hosts, &visits, jobs, &mut store)?;
+
+    let worst = results.iter().map(|r| r.exit).max().unwrap_or(0);
+    let unverified_release = results.iter().any(|r| r.unverified_release);
+    let verified = cx.expect.as_ref().map(|(key, v)| {
+        // It could not be examined.
+        let outcome = results.iter().find_map(|r| r.verified).unwrap_or(ExpectResolvedOutcome::Unobserved);
+        (key, *v, outcome)
+    });
+    let exit = match &verified {
+        _ if unverified_release => 5,
+        Some((.., outcome)) => outcome.exit_code(),
+        None => worst,
+    };
+    let status = match worst {
+        0 => "pass",
+        3 => "fail",
+        _ => "partial",
+    };
+    let data = json!({
+        "profile": profile,
+        "status": status,
+        "hosts": results.into_iter().map(|r| r.data).collect::<Vec<_>>(),
+        "expect_resolved": verified.map(|(key, v, o)| json!({"finding": key, "vantage": v, "outcome": o})),
+    });
+    let at = now();
+    let text = render_scan(&data, at);
+    if let Some(path) = a.get("--html") {
+        write_html_file(path, db, &fleet_html(&text))?;
+        eprintln!("pqc: wrote HTML report to {path}");
+    }
+    let human = !a.has("--json") && std::io::stdout().is_terminal();
+    Ok(Ok_ { data, exit, meta: Meta { as_of: Some(at), ..Meta::default() }, text: human.then_some(text) })
+}
+
+/// Examine hosts, several at once, saving each one's evidence when all of it
+/// is in. Results are in the order of `hosts`.
+fn visit_hosts(
+    cx: &FleetScan,
+    hosts: &[FleetHost],
+    visits: &[(usize, Vantage)],
+    jobs: usize,
+    store: &mut Store,
+) -> Result<Vec<HostResult>, Fail> {
+    let pacer = collect::PerIpPacer::new();
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let mut waiting: Vec<(usize, Vec<Visit>)> = (0..hosts.len()).map(|i| (visits.iter().filter(|v| v.0 == i).count(), vec![])).collect();
+    let mut results: Vec<Option<Result<HostResult, Fail>>> = hosts.iter().map(|_| None).collect();
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..jobs.min(visits.len()) {
+            let (tx, pacer, next, stop) = (tx.clone(), &pacer, &next, &stop);
+            s.spawn(move || {
+                while let Some(&(i, vantage)) = visits.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let h = &hosts[i];
+                    let at = now();
+                    let found = match vantage {
+                        Vantage::Local => {
+                            eprintln!("pqc: {}: collecting…", h.id);
+                            fleet_ssh::collect_host(h, &cx.ssh, cx.policy).map(|c| Probe::Done(Box::new(c)))
+                        }
+                        Vantage::Probe => fleet_ssh::probe_host(h, cx.policy, pacer),
+                    };
+                    if tx.send((i, Visit { vantage, at, found })).is_err() || stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut save = |i: usize, visits: Vec<Visit>| {
+            let r = settle(cx, &hosts[i], visits, store);
+            // The database is unusable, so there is no use going on.
+            stop.fetch_or(r.is_err(), Ordering::Relaxed);
+            results[i] = Some(r);
+        };
+        for (i, (n, _)) in waiting.iter().enumerate() {
+            if *n == 0 {
+                save(i, vec![]);
+            }
+        }
+        for (i, visit) in rx {
+            let (n, done) = &mut waiting[i];
+            done.push(visit);
+            if done.len() == *n {
+                save(i, std::mem::take(done));
+            }
+        }
+    });
+    let mut out = vec![];
+    for r in results.into_iter().flatten() {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+struct HostResult {
+    data: Value,
+    /// 0, 3 or 4.
+    exit: i32,
+    unverified_release: bool,
+    verified: Option<ExpectResolvedOutcome>,
+}
+
+/// Save what was found on a host, and judge the host by it.
+fn settle(cx: &FleetScan, host: &FleetHost, mut visits: Vec<Visit>, store: &mut Store) -> Result<HostResult, Fail> {
+    let mut judged = cx.judged(host);
+    let mut errors: BTreeMap<Vantage, HostError> = BTreeMap::new();
+    let (mut notes, mut drifts) = (vec![], vec![]);
+    let mut verified = None;
+    // Probes are compared with what the host says, so that comes first.
+    visits.sort_by_key(|v| v.vantage);
+    for Visit { vantage, at, found } in visits {
+        let saved = match found {
+            Ok(Probe::Done(c)) => save_visit(cx, host, vantage, at, *c, store, &mut notes, &mut drifts)?,
+            // Nothing was attempted, so there is no failure to record.
+            Ok(Probe::NotApplicable(note)) if cx.probe_only => {
+                let e = HostError { code: "NO_PROBE_ENDPOINTS", detail: note.detail };
+                eprintln!("pqc: {}: {}: {}", host.id, e.code, e.detail);
+                errors.insert(vantage, e);
+                continue;
+            }
+            Ok(Probe::NotApplicable(note)) => {
+                judged.retain(|v| *v != vantage);
+                notes.push(note);
+                // No later probe would clear it.
+                if store.host_attempts(&host.id)?.iter().any(|a| a.vantage == vantage && a.error.is_some()) {
+                    store.record_host_attempt(&host.id, vantage, at, None)?;
+                }
+                continue;
+            }
+            Err(e) => Err(e),
+        };
+        match saved {
+            Ok(outcome) => {
+                verified = verified.or(outcome);
+                store.record_host_attempt(&host.id, vantage, at, None)?;
+            }
+            Err(e) => {
+                eprintln!("pqc: {}: {}: {}", host.id, e.code, e.detail);
+                store.record_host_attempt(&host.id, vantage, at, Some(&format!("{}: {}", e.code, e.detail)))?;
+                errors.insert(vantage, e);
+            }
+        }
+    }
+
+    let at = now();
+    let decisions = store.decisions(cx.profile, &cx.policy.hash)?;
+    let mut vantages = vec![];
+    // Least to most serious.
+    const STATUSES: [&str; 6] = ["pass", "fail", "partial", "stale", "missing", "failed"];
+    let mut worst = 0;
+    for v in judged {
+        let latest = store.latest_host_snapshot(&host.id, v)?;
+        let error = errors.get(&v);
+        let mut gate = None;
+        let status = match (&latest, error) {
+            (_, Some(_)) => "failed",
+            (None, None) => "missing",
+            (Some(m), None) if at.saturating_sub(m.captured_at) > cx.max_age => "stale",
+            (Some(m), None) => {
+                let a = evaluate(&store.snapshot(m.snapshot_id)?.snapshot, cx.policy, cx.profile);
+                match gate.insert(disposition(&a, &decisions, at, cx.strict)).status {
+                    GateStatus::Pass => "pass",
+                    GateStatus::Fail => "fail",
+                    GateStatus::Partial => "partial",
+                }
+            }
+        };
+        worst = worst.max(STATUSES.iter().position(|s| *s == status).unwrap_or(STATUSES.len() - 1));
+        vantages.push(json!({
+            "vantage": v,
+            "status": status,
+            "snapshot_id": latest.as_ref().map(|m| m.snapshot_id),
+            "captured_at": latest.as_ref().map(|m| m.captured_at),
+            "error": error.map(|e| json!({"code": e.code, "detail": e.detail})),
+            "gate": gate,
+        }));
+    }
+    // Nothing on the host itself was examined.
+    if cx.strict && host.mode == HostMode::ProbeOnly {
+        worst = worst.max(2);
+    }
+    Ok(HostResult {
+        data: json!({
+            "host": host.id, "mode": host.mode, "status": STATUSES[worst], "vantages": vantages,
+            "vantage_disagreement": drifts, "notes": notes.iter().map(Note::json).collect::<Vec<_>>(),
+        }),
+        exit: match worst {
+            0 => 0,
+            1 => 3,
+            _ => 4,
+        },
+        unverified_release: errors.values().any(|e| e.code == fleet_ssh::VERIFICATION_FAILED),
+        verified,
+    })
+}
+
+/// Save evidence, and say whether it shows the finding being verified to be
+/// fixed. The inner error is one that concerns only this host.
+#[allow(clippy::too_many_arguments)]
+fn save_visit(
+    cx: &FleetScan,
+    host: &FleetHost,
+    vantage: Vantage,
+    at: i64,
+    mut c: Collected,
+    store: &mut Store,
+    notes: &mut Vec<Note>,
+    drifts: &mut Vec<pqc_core::vantage_drift::VantageDrift>,
+) -> Result<Result<Option<ExpectResolvedOutcome>, HostError>, Fail> {
+    notes.append(&mut c.notes);
+    if vantage == Vantage::Probe
+        && let Some(local) = store.latest_host_snapshot(&host.id, Vantage::Local)?
+    {
+        // For advice about the endpoints.
+        c.facts = Some(HostFacts { hostname: host.id.clone(), ..local.host_facts });
+        if now().saturating_sub(local.captured_at) <= cx.max_age {
+            let bindings: Vec<ServiceBinding> = serde_json::from_value(local.bundle_meta["service_bindings"].clone()).unwrap_or_default();
+            let said = store.snapshot(local.snapshot_id)?.snapshot;
+            let (found, skipped) = check_vantage_disagreement_report(&said, &bindings, &c.snapshot, cx.policy);
+            let mut targets: Vec<&str> = found.iter().map(|d| d.target.as_str()).collect();
+            targets.dedup();
+            for t in &targets {
+                c.snapshot = fleet_ssh::with_gap(c.snapshot, t, &format!("vantage://VANTAGE_DISAGREEMENT/{t}"), Reason::ProtocolError);
+            }
+            if !targets.is_empty() {
+                notes.push(Note::new(
+                    "VANTAGE_DISAGREEMENT",
+                    "what it serves is not what its configuration says; its services may need a restart, or something else may be answering",
+                ));
+            }
+            if !skipped.is_empty() {
+                notes.push(Note::new("VANTAGE_COMPARISON_SKIPPED", "vantage comparison skipped: ambiguous or unmapped service binding"));
+            }
+            drifts.extend(found);
+        }
+    }
+    let facts = c.facts.unwrap_or_else(|| HostFacts {
+        hostname: host.id.clone(),
+        os: OsKind::Other,
+        arch: ArchKind::Other,
+        is_root: false,
+        init_system: InitSystem::Unknown,
+        crypto_policies: false,
+        home_dir: None,
+    });
+    // Compared with what was known before: once saved, it would be compared
+    // with itself.
+    let outcome = match &cx.expect {
+        Some((key, v)) if *v == vantage => Some(evaluate_expect_resolved(
+            store, &host.id, vantage, &c.snapshot, at, key, cx.profile, cx.policy, now(), cx.max_age,
+        )?),
+        _ => None,
+    };
+    let request_id = format!("fleet-scan:{}:{}:{}", cx.run_id, host.id, vantage.as_str());
+    let request_hash = hash("pqc/request/v1", &("fleet-scan", &host.id, vantage, &c.inventory, cx.profile));
+    let assessment = evaluate(&c.snapshot, cx.policy, cx.profile);
+    let saved = store.commit_host_snapshot_with_meta(
+        &host.id, vantage, None, &facts, c.bundle_meta.as_ref(), &request_id, &request_hash, at, &c.inventory, &c.plan,
+        &c.snapshot, &assessment,
+    );
+    match saved.map_err(Fail::from) {
+        Ok(_) => Ok(Ok(outcome)),
+        Err(f) if f.exit == 2 => Ok(Err(HostError { code: f.code, detail: f.detail })),
+        Err(f) => Err(f),
+    }
+}
+
+/// `fleet scan` data as text.
+fn render_scan(data: &Value, now: i64) -> String {
+    use std::fmt::Write;
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut o = String::new();
+    for h in list(&data["hosts"]) {
+        let _ = writeln!(o, "{:<32}  {}", s(&h["host"]), s(&h["status"]).to_uppercase());
+        for v in list(&h["vantages"]) {
+            let from = if v["vantage"] == "probe" { "over the network" } else { "on the host" };
+            let what = match s(&v["status"]).as_str() {
+                "pass" => "no problems you can fix now".into(),
+                "fail" => {
+                    let n = list(&v["gate"]["open"]).len() + list(&v["gate"]["expired"]).len();
+                    plural(n, "problem", "problems")
+                }
+                "partial" => "some required checks could not run".into(),
+                "stale" => "last examined too long ago".into(),
+                "missing" => "never examined".into(),
+                _ => format!("{}: {}", s(&v["error"]["code"]), s(&v["error"]["detail"])),
+            };
+            let seen = v["captured_at"].as_i64().map(|t| format!(" ({})", ago(now - t))).unwrap_or_default();
+            let _ = writeln!(o, "    {from}: {what}{seen}");
+        }
+        for d in list(&h["vantage_disagreement"]) {
+            let _ = writeln!(o, "    disagreement at {}: {}", s(&d["locator"]), s(&d["detail"]));
+        }
+        for n in list(&h["notes"]) {
+            let _ = writeln!(o, "    note: {}", s(&n["detail"]));
+        }
+    }
+    let result = match data["status"].as_str() {
+        Some("pass") => "PASS",
+        Some("fail") => "FAIL",
+        _ => "INCOMPLETE (some hosts could not be fully examined)",
+    };
+    let _ = writeln!(o, "\nResult: {result}  (profile {})", s(&data["profile"]));
+    if let Some(outcome) = data["expect_resolved"]["outcome"].as_str() {
+        let _ = writeln!(o, "Finding {}: {outcome}", s(&data["expect_resolved"]["finding"]));
+    }
+    o
+}
+
+// ponytail: the text summary as a page, until `fleet scan` can render the
+// fleet report.
+fn fleet_html(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!("<!DOCTYPE html>\n<html lang=\"en\"><meta charset=\"utf-8\"><title>pqc fleet</title>\n<pre>\n{text}</pre>\n</html>\n")
+}
+
 fn fleet_import(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--host", "--profile", "--strict", "--expect-resolved"])?;
     let host = host_id(a.req("--host")?, "--host")?;
     let profile = a.profile_or_default()?;
-    let expect = a.get("--expect-resolved").map(str::to_string);
-    if expect.as_deref().is_some_and(|k| !pqc_core::valid_hash(k)) {
-        return Err(bad_field("--expect-resolved", "expected a finding's 64-digit hash"));
-    }
+    let expect = expect_resolved(&a)?;
     let path = match a.pos.as_slice() {
         [] => "-",
         [path] => path,
@@ -1252,7 +1833,7 @@ fn fleet_import(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let request_id = format!("fleet-import:{host}:{}", m.digest);
     let duplicate = store.request(&request_id)?.is_some();
     let id = store.commit_host_snapshot_with_meta(
-        host, Vantage::Local, Some(&m.digest), &m.host_facts, Some(&m.bundle_meta_json()), &request_id, &m.digest,
+        host, Vantage::Local, Some(&m.digest), &m.host_facts, Some(&fleet_ssh::bundle_meta(&m)), &request_id, &m.digest,
         m.captured_at, &m.inventory, &m.plan, &m.snapshot, &assessment,
     )?;
     // A bundle imported before may have been evaluated under another profile.
@@ -1925,6 +2506,42 @@ mod tests {
         assert_eq!(fails(&db, &["fleet", "remove"]), ("USAGE", 2));
         assert_eq!(fails(&db, &["fleet", "list", "web1"]), ("USAGE", 2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durations_have_units() {
+        for (s, want) in [("90", 90), ("90s", 90), ("30m", 1800), ("12h", 43_200), ("7d", DEFAULT_MAX_AGE), ("2w", 1_209_600), ("0", 0)] {
+            assert_eq!(parse_duration(s), Some(want), "{s}");
+        }
+        for s in ["", "d", "-1d", "+1d", "1.5d", "1y", "1 d", "7dd", "99999999999999999999", "9223372036854775807w", "1é"] {
+            assert_eq!(parse_duration(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn scans_are_summarized_as_text() {
+        let gate = json!({"open": ["a", "b"], "expired": ["c"]});
+        let v = |vantage: &str, status: &str| json!({"vantage": vantage, "status": status, "captured_at": 0, "gate": gate, "error": null});
+        let down = json!({"vantage": "local", "status": "failed", "captured_at": null, "error": {"code": "UNREACHABLE", "detail": "no answer"}});
+        let data = json!({"profile": "IMMEDIATE_HYBRID", "status": "partial", "expect_resolved": {"finding": "abc", "outcome": "RESOLVED"}, "hosts": [
+            {"host": "web1", "status": "fail", "vantages": [v("local", "fail"), v("probe", "pass")],
+             "vantage_disagreement": [{"locator": "192.0.2.1:22", "detail": "differs"}], "notes": [{"code": "X", "detail": "take <care>"}]},
+            {"host": "web2", "status": "failed", "vantages": [down], "vantage_disagreement": [], "notes": []},
+        ]});
+        let text = render_scan(&data, 7200);
+        for want in [
+            "FAIL\n", "on the host: 3 problems (2 hours ago)", "over the network: no problems", "disagreement at 192.0.2.1:22: differs",
+            "note: take <care>", "UNREACHABLE: no answer\n", "Result: INCOMPLETE", "Finding abc: RESOLVED",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let html = fleet_html(&text);
+        assert!(html.contains("take &lt;care&gt;") && !html.contains("<care>"));
+
+        let c = |rostered: bool| json!({"name": "web1", "ssh_target": "ops@web1", "source": "ssh_config", "rostered": rostered});
+        assert!(render_candidates(&[c(false)]).contains("pqc fleet add web1 ops@web1"));
+        assert!(render_candidates(&[c(true)]).contains("already"));
+        assert!(render_candidates(&[]).contains("pqc fleet add"));
     }
 
     #[test]

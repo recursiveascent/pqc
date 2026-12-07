@@ -407,6 +407,8 @@ fn local_history_is_this_machine_only() {
     let plain = s.commit_scan("r1", &"h".into(), 300, &laptop.inv, &laptop.plan, &laptop.snap, &laptop.assess).unwrap();
     // The fleet's local host shares target IDs with plain scans.
     let local = commit(&mut s, "laptop", Vantage::Local, None, "r2", 200, &laptop).unwrap();
+    // Its endpoints seen over the network are not the machine itself.
+    commit(&mut s, "laptop", Vantage::Probe, None, "r3", 500, &scan(&["laptop--probe-ssh-22-abcdef"])).unwrap();
     for (i, mode) in [HostMode::Ssh, HostMode::Import, HostMode::ProbeOnly].into_iter().enumerate() {
         let id = format!("remote{i}");
         s.upsert_fleet_host(&host(&id, mode)).unwrap();
@@ -415,7 +417,8 @@ fn local_history_is_this_machine_only() {
     }
     let ids: Vec<i64> = s.local_only_history().unwrap().iter().map(|e| e.snapshot_id).collect();
     assert_eq!(ids, [local, plain]);
-    assert_eq!(s.history().unwrap().len(), 5);
+    assert_eq!(s.history().unwrap().len(), 6);
+    assert_eq!(s.local_targets().unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["laptop"]);
 }
 
 fn commit_plain(s: &mut Store, req: &str, scan: &Scan) -> Result<i64, StoreError> {
