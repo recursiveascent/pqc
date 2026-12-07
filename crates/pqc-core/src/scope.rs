@@ -40,6 +40,9 @@ pub enum WebServer {
     Caddy,
     Haproxy,
     Apache,
+    Envoy,
+    Postgres,
+    Redis,
 }
 
 /// A web server's main configuration file; includes are followed.
@@ -78,7 +81,19 @@ pub struct LocalSpec {
     /// Running Tailscale version (e.g. `[1, 106, 3]`), when observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_version: Option<Vec<u32>>,
-    /// Web server configurations whose TLS settings are read.
+    /// Active Tailscale peers observed falling back to classical WireGuard (`wg-v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_classical_peers: Option<u32>,
+    /// OpenVPN configuration files (`.conf` / `.ovpn`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openvpn: Vec<PathBuf>,
+    /// strongSwan configuration files (`swanctl.conf` / `ipsec.conf`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strongswan: Vec<PathBuf>,
+    /// Git configuration files (`~/.gitconfig`, `~/.config/git/config`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_configs: Vec<PathBuf>,
+    /// Web server, proxy, and datastore TLS configurations.
     #[serde(default)]
     pub web: Vec<WebConfig>,
 }
@@ -204,7 +219,18 @@ impl Inventory {
                 return Err(err("MODE_SPEC_MISMATCH", format!("{}: active mode requires an endpoint and vice versa", t.id)));
             }
             if let Some(l) = &t.local {
-                let paths = l.roots.iter().chain(&l.trust_stores).chain(&l.sshd_t).chain(&l.authorized_keys);
+                let paths = l
+                    .roots
+                    .iter()
+                    .chain(&l.trust_stores)
+                    .chain(&l.sshd_t)
+                    .chain(&l.authorized_keys)
+                    .chain(&l.ssh_g)
+                    .chain(&l.wireguard)
+                    .chain(&l.openvpn)
+                    .chain(&l.strongswan)
+                    .chain(&l.git_configs)
+                    .chain(l.web.iter().map(|w| &w.config));
                 for p in paths {
                     if !valid_path(p) {
                         return Err(err("INVALID_PATH", format!("{}: {}", t.id, p.display())));

@@ -111,28 +111,42 @@ fn parse_tailscale_version(raw: &str) -> Option<Vec<u32>> {
     (2..=4).contains(&parts.len()).then_some(parts)
 }
 
-fn parse_tailscale_status_json(raw: &str) -> Option<(bool, Option<Vec<u32>>)> {
+fn parse_tailscale_status_json(raw: &str) -> Option<(bool, Option<Vec<u32>>, Option<u32>)> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = v.as_object()?;
     if obj.get("BackendState").and_then(|s| s.as_str()).is_some_and(|s| s != "Running") {
-        return Some((false, None));
+        return Some((false, None, None));
     }
     let version = obj.get("Version").and_then(|s| s.as_str()).and_then(parse_tailscale_version);
-    Some((true, version))
+    // Tailscale 1.106.4+ populates `Peer.<id>.Protocol` on active tunnels:
+    // `"wg-v1-ts-pqh-v1"` for hybrid ML-KEM-768, `"wg-v1"` for classical fallback.
+    let classical_peers = obj.get("Peer").and_then(|p| p.as_object()).map(|peers| {
+        peers
+            .values()
+            .filter_map(|p| p.get("Protocol").and_then(|s| s.as_str()))
+            .filter(|proto| !proto.is_empty() && *proto != "wg-v1-ts-pqh-v1")
+            .count() as u32
+    });
+    Some((true, version, classical_peers))
 }
 
-fn tailscale_status() -> (bool, Option<Vec<u32>>) {
+fn tailscale_status() -> (bool, Option<Vec<u32>>, Option<u32>) {
     for bin in ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+        if let Some(out) = run(bin, &["status", "--json"])
+            && let Some(res) = parse_tailscale_status_json(&out)
+        {
+            return res;
+        }
         if let Some(out) = run(bin, &["status", "--peers=false", "--json"])
             && let Some(res) = parse_tailscale_status_json(&out)
         {
             return res;
         }
         if run(bin, &["status", "--peers=false"]).is_some() {
-            return (true, None);
+            return (true, None, None);
         }
     }
-    (false, None)
+    (false, None, None)
 }
 
 fn wireguard_configs() -> Vec<PathBuf> {
@@ -143,6 +157,55 @@ fn wireguard_configs() -> Vec<PathBuf> {
         }
     }
     out.sort();
+    out
+}
+
+fn openvpn_configs() -> Vec<PathBuf> {
+    let mut out = vec![];
+    for dir in [
+        "/etc/openvpn",
+        "/etc/openvpn/server",
+        "/etc/openvpn/client",
+        "/usr/local/etc/openvpn",
+        "/opt/homebrew/etc/openvpn",
+    ] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            out.extend(
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "conf" || e == "ovpn")),
+            );
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn strongswan_configs() -> Vec<PathBuf> {
+    let mut out = vec![];
+    for f in [
+        "/etc/swanctl/swanctl.conf",
+        "/etc/ipsec.conf",
+        "/usr/local/etc/swanctl/swanctl.conf",
+        "/opt/homebrew/etc/swanctl/swanctl.conf",
+    ] {
+        let p = PathBuf::from(f);
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    for dir in ["/etc/swanctl/conf.d", "/usr/local/etc/swanctl/conf.d", "/opt/homebrew/etc/swanctl/conf.d"] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            out.extend(
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "conf")),
+            );
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -360,13 +423,33 @@ pub fn this_machine(state: &Path) -> Discovery {
     let user = env("USER").unwrap_or_else(|| "operator".into());
     let accounts = accounts(root);
     let mut roots: Vec<PathBuf> = vec![];
+    let mut git_configs: Vec<PathBuf> = vec![];
     for a in &accounts {
-        for sub in [".ssh", ".config/sops/age", ".config/age", "Library/Application Support/sops/age"] {
+        for sub in [
+            ".ssh",
+            ".config/sops/age",
+            ".config/age",
+            "Library/Application Support/sops/age",
+            ".gnupg",
+            ".local/share/pgp.cert.d",
+            "Library/Application Support/pgp.cert.d",
+        ] {
             roots.push(a.home.join(sub));
+        }
+        for g in [".gitconfig", ".config/git/config"] {
+            let p = a.home.join(g);
+            if p.is_file() {
+                git_configs.push(p);
+            }
         }
     }
     roots.extend(env("SOPS_AGE_KEY_FILE").map(PathBuf::from));
+    roots.extend(env("GNUPGHOME").map(PathBuf::from));
     roots.retain(|p| p.exists());
+    roots.sort();
+    roots.dedup();
+    git_configs.sort();
+    git_configs.dedup();
     if Path::new("/etc/ssh").is_dir() {
         roots.push("/etc/ssh".into());
     }
@@ -391,8 +474,10 @@ pub fn this_machine(state: &Path) -> Discovery {
     authorized_keys.dedup();
 
     let ssh_g = effective_ssh(state);
-    let (tailscale, tailscale_version) = tailscale_status();
+    let (tailscale, tailscale_version, tailscale_classical_peers) = tailscale_status();
     let wireguard = wireguard_configs();
+    let openvpn = openvpn_configs();
+    let strongswan = strongswan_configs();
     if !root {
         d.notes.push("Not running as root: only your own account was examined. Run `sudo pqc` to include every account's authorized_keys and sshd's effective configuration.".into());
     } else if ssh_g.is_some() {
@@ -413,8 +498,12 @@ pub fn this_machine(state: &Path) -> Discovery {
             authorized_keys,
             ssh_g,
             wireguard,
+            openvpn,
+            strongswan,
+            git_configs,
             tailscale,
             tailscale_version,
+            tailscale_classical_peers,
             web: crate::collect::webconf::discover()
                 .into_iter()
                 .map(|(server, config)| crate::scope::WebConfig { server, config })
@@ -603,15 +692,21 @@ mod tests {
 
         assert_eq!(
             parse_tailscale_status_json(r#"{"BackendState":"Running","Version":"1.106.3-tcd47bbd27-g31ea84788"}"#),
-            Some((true, Some(vec![1, 106, 3])))
+            Some((true, Some(vec![1, 106, 3]), None))
+        );
+        assert_eq!(
+            parse_tailscale_status_json(
+                r#"{"BackendState":"Running","Version":"1.106.4","Peer":{"a":{"Protocol":"wg-v1-ts-pqh-v1"},"b":{"Protocol":"wg-v1"},"c":{}}}"#
+            ),
+            Some((true, Some(vec![1, 106, 4]), Some(1)))
         );
         assert_eq!(
             parse_tailscale_status_json(r#"{"BackendState":"Stopped","Version":"1.106.3"}"#),
-            Some((false, None))
+            Some((false, None, None))
         );
         assert_eq!(
             parse_tailscale_status_json(r#"{"BackendState":"Running"}"#),
-            Some((true, None))
+            Some((true, None, None))
         );
         assert_eq!(parse_tailscale_status_json("not json"), None);
     }

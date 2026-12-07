@@ -324,6 +324,8 @@ pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Asses
         for (o, class) in entries {
             let rule = if *class == "KEX_SNTRUP761X25519" && !mlkem {
                 "KEX_SNTRUP761X25519_MLKEM_UNAVAILABLE"
+            } else if *class == "KEX_P384" && mlkem && o.role == Role::TlsKex {
+                "KEX_P384_FALLBACK"
             } else {
                 class
             };
@@ -738,5 +740,68 @@ mod tests {
         let read = evaluate(&snap(ev), p, Profile::ImmediateHybrid);
         assert!(diff(&before, &read).iter().all(|d| d.change == Change::Resolved));
         assert!(diff(&empty, &before).iter().all(|d| d.change == Change::Introduced));
+    }
+
+    #[test]
+    fn p384_tls_fallback_permitted_only_with_mlkem() {
+        let p = Policy::embedded();
+        let tls = |groups: &[&str]| {
+            let mut ev = Evidence::default();
+            let ctx = context("tls", &["example.org:443"]);
+            for g in groups {
+                ev.observe("t", &ctx, "192.0.2.1:443", Role::TlsKex, Facts::Offer {
+                    row: "tls".into(),
+                    axis: Axis::Kex,
+                    offered: vec![],
+                    selected: Some((*g).into()),
+                    outcome: Outcome::Accepted,
+                });
+            }
+            snap(ev)
+        };
+        // X25519MLKEM768 + P-384 fallback: passes IMMEDIATE_HYBRID, fails CNSA_2_0_STRICT.
+        let hybrid_p384 = tls(&["tls-group:4588", "tls-group:24"]);
+        let a_imm = evaluate(&hybrid_p384, p, Profile::ImmediateHybrid);
+        assert!(a_imm.findings.iter().any(|f| f.rule == "KEX_P384_FALLBACK" && f.verdict == Verdict::Stopgap));
+        assert_eq!(disposition(&a_imm, &[], 0, false).status, GateStatus::Pass);
+        let a_strict = evaluate(&hybrid_p384, p, Profile::Cnsa20Strict);
+        assert_eq!(disposition(&a_strict, &[], 0, false).status, GateStatus::Fail);
+
+        // P-384 alone (no ML-KEM): still fails IMMEDIATE_HYBRID.
+        let p384_only = tls(&["tls-group:24"]);
+        let a_only = evaluate(&p384_only, p, Profile::ImmediateHybrid);
+        assert!(a_only.findings.iter().any(|f| f.rule == "KEX_P384" && f.verdict == Verdict::Fail));
+        assert_eq!(disposition(&a_only, &[], 0, false).status, GateStatus::Fail);
+
+        // X25519MLKEM768 + X25519 + P-384: still fails due to 256-bit ECC fallback.
+        let with_x25519 = tls(&["tls-group:4588", "tls-group:29", "tls-group:24"]);
+        let a_bad = evaluate(&with_x25519, p, Profile::ImmediateHybrid);
+        assert!(a_bad.findings.iter().any(|f| f.rule == "PQ_SILENT_FALLBACK"));
+        assert_eq!(disposition(&a_bad, &[], 0, false).status, GateStatus::Fail);
+    }
+
+    #[test]
+    fn ssh_mldsa87_p384_experimental_and_rfc10073_composite_x509() {
+        let p = Policy::embedded();
+        let eval_key = |alg: &str, profile: Profile| {
+            let mut ev = Evidence::default();
+            key(&mut ev, alg, "fp1", Binding::Accepted, None);
+            evaluate(&snap(ev), p, profile).findings[0].clone()
+        };
+        // ssh-mldsa87-p384 passes both IMMEDIATE_HYBRID and STOPGAP_NO_256_ECC.
+        assert_eq!(eval_key("ssh-key:ssh-mldsa87-p384", Profile::ImmediateHybrid).verdict, Verdict::Pass);
+        assert_eq!(eval_key("ssh-key:ssh-mldsa87-p384", Profile::StopgapNo256Ecc).verdict, Verdict::Pass);
+        assert_eq!(eval_key("ssh-key:ssh-mldsa87-p384", Profile::Cnsa20Strict).verdict, Verdict::Transitional);
+
+        // OpenSSH 10.4/10.5 experimental format fails cleanly instead of UNKNOWN.
+        let exp = eval_key("ssh-key:ssh-mldsa44-ed25519@openssh.com", Profile::ImmediateHybrid);
+        assert_eq!(exp.rule, "AUTH_MLDSA_EXPERIMENTAL");
+        assert_eq!(exp.verdict, Verdict::Fail);
+
+        // RFC 10073 composite ML-DSA X.509 OIDs.
+        assert_eq!(eval_key("x509-spki:1.3.6.1.5.5.7.6.40", Profile::ImmediateHybrid).verdict, Verdict::Pass);
+        assert_eq!(eval_key("x509-spki:1.3.6.1.5.5.7.6.40", Profile::StopgapNo256Ecc).verdict, Verdict::Fail);
+        assert_eq!(eval_key("x509-spki:1.3.6.1.5.5.7.6.49", Profile::ImmediateHybrid).verdict, Verdict::Pass);
+        assert_eq!(eval_key("x509-spki:1.3.6.1.5.5.7.6.49", Profile::StopgapNo256Ecc).verdict, Verdict::Pass);
     }
 }

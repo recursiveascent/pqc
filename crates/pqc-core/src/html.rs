@@ -299,7 +299,9 @@ fn domain_meta(d: Domain) -> (&'static str, &'static str) {
         Domain::Certificates => ("certs", "Certificates"),
         Domain::Tailscale => ("tailscale", "Tailscale"),
         Domain::WireGuard => ("wireguard", "WireGuard"),
+        Domain::Vpn => ("vpn", "VPN"),
         Domain::Age => ("age", "age / sops"),
+        Domain::Signing => ("signing", "Signing / PGP"),
     }
 }
 
@@ -496,7 +498,9 @@ fn role_label(r: Role) -> &'static str {
         Role::SshClientKex => "SSH client KEX",
         Role::SshUserCa => "SSH user CA",
         Role::FileEncryptionKey => "age identity",
-        Role::VpnKex => "WireGuard",
+        Role::GitSigningKey => "Git signing key",
+        Role::OpenPgpKey => "OpenPGP key",
+        Role::VpnKex => "VPN",
         Role::ManagedVpnKex => "Tailscale",
         Role::TlsKex => "TLS KEX",
         Role::TlsVersion => "TLS version",
@@ -571,7 +575,9 @@ const SYMBOLS: &str = r##"<svg width="0" height="0" style="position:absolute" ar
 <symbol id="i-certs" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="4.75"/><path d="M9 13.5 8 20l4-2.2 4 2.2-1-6.5"/></g></symbol>
 <symbol id="i-tailscale" viewBox="0 0 24 24"><g fill="#fff"><g opacity=".42"><circle cx="6" cy="6" r="2.1"/><circle cx="12" cy="6" r="2.1"/><circle cx="18" cy="6" r="2.1"/><circle cx="6" cy="18" r="2.1"/><circle cx="18" cy="18" r="2.1"/></g><circle cx="6" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="18" cy="12" r="2.1"/><circle cx="12" cy="18" r="2.1"/></g></symbol>
 <symbol id="i-wireguard" viewBox="0 0 24 24"><path d="M12 4l6.75 2.75v5.5c0 4-2.9 6.75-6.75 8-3.85-1.25-6.75-4-6.75-8v-5.5z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></symbol>
+<symbol id="i-vpn" viewBox="0 0 24 24"><path d="M12 4l6.75 2.75v5.5c0 4-2.9 6.75-6.75 8-3.85-1.25-6.75-4-6.75-8v-5.5z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></symbol>
 <symbol id="i-age" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="12" r="4"/><path d="M12 12h8.5M16.5 12v3.25M20 12v2.5"/></g></symbol>
+<symbol id="i-signing" viewBox="0 0 24 24"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="12" r="4"/><path d="M12 12h8.5M16.5 12v3.25M20 12v2.5"/></g></symbol>
 <symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
 "##;
@@ -657,7 +663,9 @@ details[open] > summary > .chev { transform: rotate(90deg); }
 .icon-certs { background: #c2410c; }
 .icon-tailscale { background: #1d4ed8; }
 .icon-wireguard { background: #b91c1c; }
+.icon-vpn { background: #0369a1; }
 .icon-age { background: #6d28d9; }
+.icon-signing { background: #4f46e5; }
 .title { grid-area: title; margin: 0; font-size: inherit; font-weight: 600; }
 .num { font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
 .issue-action { grid-area: action; font-size: var(--small); line-height: 1.54; color: var(--muted); }

@@ -72,9 +72,9 @@ When you run `pqc` on a machine, it reads:
 
 - **OpenSSH server and client state:** `~/.ssh`, `/etc/ssh`, `authorized_keys`, `known_hosts`, host keys, trusted user CAs, `sshd -T` output (when run with root privileges), and `ssh -G` output.
 - **X.509 certificates and trust stores:** local certificates and the system CA bundle (`/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, or `/etc/ssl/ca-bundle.pem`).
-- **File encryption keys:** `age` and `sops` identities under `~/.config/sops/age`, `~/.config/age`, `~/Library/Application Support/sops/age`, and `SOPS_AGE_KEY_FILE`.
-- **VPN configuration:** WireGuard `.conf` files and running Tailscale status and version (checks for 1.106.3+ ML-KEM-768 Noise IKhfs support).
-- **Web server TLS configuration:** nginx, Caddy, HAProxy, and Apache config files and their includes.
+- **File encryption & signing keys:** `age`/`sops` identities under `~/.config/sops/age`, `~/.config/age`, `~/Library/Application Support/sops/age`, and `SOPS_AGE_KEY_FILE`; OpenPGP/GnuPG/Sequoia keys (`~/.gnupg`, `pgp.cert.d`, RFC 9980); and Git SSH signing keys (`~/.gitconfig`, `~/.config/git/config`).
+- **VPN configuration:** WireGuard `.conf`, OpenVPN `.conf`/`.ovpn`, strongSwan `swanctl.conf`/`ipsec.conf` (RFC 9370), and running Tailscale status, version (1.106.3+ ML-KEM-768 Noise IKhfs), and live per-peer protocol fallback (1.106.4+).
+- **Web server, proxy & datastore TLS configuration:** nginx, Caddy, HAProxy, Apache, Envoy, PostgreSQL (`ssl_groups`/`ssl_ecdh_curve`), and Redis (`tls-groups`/`tls-protocols`) config files and their includes.
 - **Local network listeners:** non-loopback TCP listeners on this machine that speak SSH or TLS (via `ss` or `netstat`).
 
 `pqc` never asks for passphrases, never decrypts private keys, and never writes private key material to logs or the database.
@@ -94,7 +94,7 @@ You can evaluate one snapshot under all three built-in profiles without scanning
 
 | Profile | Key exchange (Priority 1) | Authentication, keys, and certs (Priority 2) |
 |---|---|---|
-| `IMMEDIATE_HYBRID` *(default)* | Hybrid ML-KEM required (`X25519MLKEM768`, `SecP384r1MLKEM1024`, SSH `mlkem768x25519-sha256`). `sntrup761x25519` passes as transitional only when ML-KEM is not available. | ML-DSA preferred (`ML-DSA-44/65/87`, `ssh-mldsa44-ed25519`). `ECDSA P-384`/`P-521` and `RSA >= 3072` pass as `STOPGAP`. `RSA-2048` fails as `LEGACY_EXCEPTION` without an active waiver. |
+| `IMMEDIATE_HYBRID` *(default)* | Hybrid ML-KEM required (`X25519MLKEM768`, `SecP384r1MLKEM1024`, SSH `mlkem768x25519-sha256`). TLS `P-384` fallback alongside ML-KEM passes as `STOPGAP`. `sntrup761x25519` passes as transitional only when ML-KEM is not available. | ML-DSA preferred (`ML-DSA-44/65/87`, RFC 10073 composite ML-DSA, `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`). `ECDSA P-384`/`P-521` and `RSA >= 3072` pass as `STOPGAP`. `RSA-2048` fails as `LEGACY_EXCEPTION` without an active waiver. |
 | `CNSA_2_0_STRICT` | Standalone `ML-KEM-1024` only. Hybrids are `TRANSITIONAL` and fail the gate without a waiver. | `ML-DSA-87` only. |
 | `STOPGAP_NO_256_ECC` | Blocks all 256-bit ECC (including `X25519MLKEM768`), DSA, and finite-field DH. `SecP384r1MLKEM1024` passes; `P-384` and `P-521` pass as `STOPGAP`. | `ECDSA P-384`/`P-521` and `RSA >= 3072` pass as `STOPGAP`. |
 
@@ -102,7 +102,7 @@ Five rules govern how `pqc` scores findings:
 
 1. **256-bit ECC is `P0_CRITICAL`.** `P-256`, `X25519`, `Ed25519`, `DSA`, and legacy finite-field DH fail as `P0_CRITICAL` in both key exchange and authentication. Under `IMMEDIATE_HYBRID` and `STOPGAP_NO_256_ECC`, rotating `Ed25519` or `P-256` keys to `ECDSA P-384` or `RSA >= 3072` clears the `P0_CRITICAL` failure while ML-DSA support rolls out.
 2. **Weakest anchor (`WEAK_TRUST_SET`).** Adding a strong key to `authorized_keys` or a trust store does not close the risk if a weak key stays in the same set. The trust set remains `P0_CRITICAL` until you remove every weak member.
-3. **No silent fallback (`PQ_SILENT_FALLBACK`).** Negotiating hybrid ML-KEM is not enough if the server still accepts classical key exchange (`X25519`, `P-256`, `curve25519-sha256`) or TLS 1.2 and older.
+3. **No silent 256-bit fallback (`PQ_SILENT_FALLBACK`).** Negotiating hybrid ML-KEM is not enough if the server still accepts 256-bit ECC key exchange (`X25519`, `P-256`, `curve25519-sha256`) or TLS 1.2 and older. Under `IMMEDIATE_HYBRID`, keeping `P-384` as a classical TLS 1.3 fallback alongside ML-KEM is permitted as `STOPGAP`.
 4. **Waiting on others.** Findings in `known_hosts` and OS root trust stores appear in reports, but they do not fail the exit code unless you pass `--strict`. Do not delete OS root CAs or wipe `known_hosts` to force a `--strict` pass.
 5. **Unobserved is not resolved.** `pqc diff` marks a finding `resolved` only when the newer snapshot has full coverage of that context. Missing files, unreachable hosts, or skipped checks yield `unobserved`.
 

@@ -28,7 +28,11 @@ pub enum Role {
     X509Cert,
     /// age identities that decrypt files at rest.
     FileEncryptionKey,
-    /// Self-managed VPN tunnel key exchange (WireGuard configuration).
+    /// Keys configured for Git commit/tag signing.
+    GitSigningKey,
+    /// OpenPGP / Sequoia / GnuPG keys.
+    OpenPgpKey,
+    /// Self-managed VPN tunnel key exchange (WireGuard, OpenVPN, strongSwan).
     VpnKex,
     /// Vendor-managed VPN tunnel key exchange (Tailscale).
     ManagedVpnKex,

@@ -50,7 +50,9 @@ pub enum Domain {
     Certificates,
     Tailscale,
     WireGuard,
+    Vpn,
     Age,
+    Signing,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -128,6 +130,10 @@ enum Kind {
     UserCa(String),
     AgeKeys(String),
     WireGuard(String),
+    OpenVpn(String),
+    StrongSwan(String),
+    GitSigning(String),
+    OpenPgp(String),
     Tailscale,
 }
 
@@ -163,12 +169,67 @@ pub fn alg_name(id: &str) -> String {
         ("x509-spki", "2.16.840.1.101.3.4.3.17") => "ML-DSA-44",
         ("x509-spki", "2.16.840.1.101.3.4.3.18") => "ML-DSA-65",
         ("x509-spki", "2.16.840.1.101.3.4.3.19") => "ML-DSA-87",
+        ("x509-spki", "1.3.6.1.5.5.7.6.37") => "ML-DSA-44 + RSA-2048-PSS",
+        ("x509-spki", "1.3.6.1.5.5.7.6.38") => "ML-DSA-44 + RSA-2048-PKCS15",
+        ("x509-spki", "1.3.6.1.5.5.7.6.39") => "ML-DSA-44 + Ed25519",
+        ("x509-spki", "1.3.6.1.5.5.7.6.40") => "ML-DSA-44 + ECDSA P-256",
+        ("x509-spki", "1.3.6.1.5.5.7.6.41") => "ML-DSA-65 + RSA-3072-PSS",
+        ("x509-spki", "1.3.6.1.5.5.7.6.42") => "ML-DSA-65 + RSA-3072-PKCS15",
+        ("x509-spki", "1.3.6.1.5.5.7.6.43") => "ML-DSA-65 + RSA-4096-PSS",
+        ("x509-spki", "1.3.6.1.5.5.7.6.44") => "ML-DSA-65 + RSA-4096-PKCS15",
+        ("x509-spki", "1.3.6.1.5.5.7.6.45") => "ML-DSA-65 + ECDSA P-256",
+        ("x509-spki", "1.3.6.1.5.5.7.6.46") => "ML-DSA-65 + ECDSA P-384",
+        ("x509-spki", "1.3.6.1.5.5.7.6.47") => "ML-DSA-65 + brainpoolP256r1",
+        ("x509-spki", "1.3.6.1.5.5.7.6.48") => "ML-DSA-65 + Ed25519",
+        ("x509-spki", "1.3.6.1.5.5.7.6.49") => "ML-DSA-87 + ECDSA P-384",
+        ("x509-spki", "1.3.6.1.5.5.7.6.50") => "ML-DSA-87 + brainpoolP384r1",
+        ("x509-spki", "1.3.6.1.5.5.7.6.51") => "ML-DSA-87 + Ed448",
+        ("x509-spki", "1.3.6.1.5.5.7.6.52") => "ML-DSA-87 + RSA-3072-PSS",
+        ("x509-spki", "1.3.6.1.5.5.7.6.53") => "ML-DSA-87 + RSA-4096-PSS",
+        ("x509-spki", "1.3.6.1.5.5.7.6.54") => "ML-DSA-87 + ECDSA P-521",
         ("x509-spki", _) => "RSA",
         ("age", "x25519") => "X25519 (age1…)",
         ("age", "mlkem768x25519") => "ML-KEM-768 + X25519 (age1pq1…)",
         ("vpn-kex", "wireguard") => "WireGuard X25519",
         ("vpn-kex", "wireguard-psk") => "WireGuard X25519 + pre-shared key",
         ("vpn-kex", "tailscale-mlkem768x25519") => "Tailscale ML-KEM-768 + X25519 (Noise IKhfs)",
+        ("vpn-kex", "tailscale-peer-classical") => "Tailscale classical peer (wg-v1)",
+        ("vpn-kex", "openvpn-tls-crypt") => "OpenVPN tls-crypt pre-shared key",
+        ("vpn-kex", "ike-mlkem768-x25519") => "IKEv2 X25519 + ML-KEM-768",
+        ("vpn-kex", "ike-mlkem1024-ecp384") => "IKEv2 ECP-384 + ML-KEM-1024",
+        ("vpn-kex", "ike-mlkem768-ecp256") => "IKEv2 ECP-256 + ML-KEM-768",
+        ("vpn-kex", "ike-mlkem1024") => "IKEv2 ML-KEM-1024",
+        ("vpn-kex", "ike-mlkem768") => "IKEv2 ML-KEM-768",
+        ("vpn-kex", "ike-mlkem512") => "IKEv2 ML-KEM-512",
+        ("vpn-kex", "ike-x25519") => "IKEv2 X25519",
+        ("vpn-kex", "ike-x448") => "IKEv2 X448",
+        ("vpn-kex", "ike-ecp256") => "IKEv2 ECP-256",
+        ("vpn-kex", "ike-ecp384") => "IKEv2 ECP-384",
+        ("vpn-kex", "ike-ecp521") => "IKEv2 ECP-521",
+        ("vpn-kex", "ike-modp") => "IKEv2 MODP",
+        ("vpn-kex", "ike-modp-legacy") => "IKEv2 legacy MODP",
+        ("vpn-kex", "ikev1") => "IKEv1",
+        ("pgp-key", "rsa") => "OpenPGP RSA",
+        ("pgp-key", "dsa") => "OpenPGP DSA",
+        ("pgp-key", "elgamal") => "OpenPGP ElGamal",
+        ("pgp-key", "ecdsa-p256") => "OpenPGP ECDSA P-256",
+        ("pgp-key", "ecdsa-p384") => "OpenPGP ECDSA P-384",
+        ("pgp-key", "ecdsa-p521") => "OpenPGP ECDSA P-521",
+        ("pgp-key", "ecdsa-secp256k1") => "OpenPGP secp256k1",
+        ("pgp-key", "ed25519") => "OpenPGP Ed25519",
+        ("pgp-key", "ed448") => "OpenPGP Ed448",
+        ("pgp-key", "ecdh-p256") => "OpenPGP ECDH P-256",
+        ("pgp-key", "ecdh-p384") => "OpenPGP ECDH P-384",
+        ("pgp-key", "ecdh-p521") => "OpenPGP ECDH P-521",
+        ("pgp-key", "x25519") => "OpenPGP X25519",
+        ("pgp-key", "x448") => "OpenPGP X448",
+        ("pgp-key", "mldsa65-ed25519") => "OpenPGP ML-DSA-65 + Ed25519",
+        ("pgp-key", "mldsa87-ed448") => "OpenPGP ML-DSA-87 + Ed448",
+        ("pgp-key", "slh-dsa-128s") => "OpenPGP SLH-DSA-SHAKE-128s",
+        ("pgp-key", "slh-dsa-128f") => "OpenPGP SLH-DSA-SHAKE-128f",
+        ("pgp-key", "slh-dsa-256s") => "OpenPGP SLH-DSA-SHAKE-256s",
+        ("pgp-key", "mlkem768-x25519") => "OpenPGP ML-KEM-768 + X25519",
+        ("pgp-key", "mlkem1024-x448") => "OpenPGP ML-KEM-1024 + X448",
         _ => v,
     };
     s.to_string()
@@ -180,6 +241,7 @@ fn finding_name(f: &Finding) -> String {
         "AUTH_RSA_2048" => format!("{base} (2048-bit)"),
         "AUTH_RSA_UNDERSIZED" => format!("{base} (under 2048-bit)"),
         "AUTH_SSH_RSA_SHA1" => format!("{base} (SHA-1 signatures)"),
+        "AUTH_MLDSA_EXPERIMENTAL" => format!("{base} (experimental OpenSSH 10.4/10.5 format)"),
         _ => base,
     }
 }
@@ -245,27 +307,50 @@ fn host_label(snapshot: &Snapshot, target: &str, with_port: bool) -> String {
 fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
     let first_obs = f.evidence.first().and_then(|id| snapshot.observations.iter().find(|o| &o.id == id));
     let is_key = matches!(first_obs.map(|o| &o.facts), Some(Facts::Key { .. }));
+    let row = first_obs.and_then(|o| match &o.facts {
+        Facts::Offer { row, .. } => Some(row.as_str()),
+        _ => None,
+    });
+    let file = file_of(&f.locator);
+    let is_openvpn = row == Some("openvpn")
+        || snapshot
+            .targets
+            .iter()
+            .any(|t| t.local.as_ref().is_some_and(|l| l.openvpn.iter().any(|p| p.to_string_lossy() == file)));
     let unknown = f.verdict == Verdict::Unknown;
     Some(match f.role {
         Role::SshKex => Kind::SshKex(host_label(snapshot, &f.target, false)),
         Role::SshHostKey if unknown && f.conditional_severity.is_some() => Kind::HostKeyFiles,
         Role::SshHostKey => Kind::SshHostKeys(host_label(snapshot, &f.target, false)),
-        Role::SshUserAuth if is_key => Kind::AuthorizedKeys(file_of(&f.locator).to_string()),
+        Role::SshUserAuth if is_key => Kind::AuthorizedKeys(file.to_string()),
         Role::SshUserAuth => Kind::SshUserKeyTypes(host_label(snapshot, &f.target, false)),
         Role::SshClientKey => Kind::OwnKeys,
-        Role::SshKnownHost | Role::SshHostCa => Kind::KnownHosts(file_of(&f.locator).to_string()),
-        Role::X509Anchor => Kind::TrustStore(file_of(&f.locator).to_string()),
+        Role::SshKnownHost | Role::SshHostCa => Kind::KnownHosts(file.to_string()),
+        Role::X509Anchor => Kind::TrustStore(file.to_string()),
         Role::X509Cert => Kind::Certificates,
-        // Findings from web server configuration files carry a path locator.
+        // Findings from local config files carry a path locator.
         Role::TlsKex | Role::TlsVersion | Role::TlsLeaf | Role::TlsChain if f.locator.starts_with('/') => {
-            Kind::WebConfig(file_of(&f.locator).to_string())
+            if is_openvpn { Kind::OpenVpn(file.to_string()) } else { Kind::WebConfig(file.to_string()) }
         }
         Role::TlsKex | Role::TlsVersion => Kind::TlsKex(host_label(snapshot, &f.target, true)),
         Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(host_label(snapshot, &f.target, true)),
         Role::SshClientKex => Kind::SshClient,
-        Role::SshUserCa => Kind::UserCa(file_of(&f.locator).to_string()),
-        Role::FileEncryptionKey => Kind::AgeKeys(file_of(&f.locator).to_string()),
-        Role::VpnKex => Kind::WireGuard(file_of(&f.locator).to_string()),
+        Role::SshUserCa => Kind::UserCa(file.to_string()),
+        Role::FileEncryptionKey => Kind::AgeKeys(file.to_string()),
+        Role::GitSigningKey => Kind::GitSigning(file.to_string()),
+        Role::OpenPgpKey => {
+            let group = if unknown && let Some(i) = file.find("pgp.cert.d") {
+                &file[..i + "pgp.cert.d".len()]
+            } else {
+                file
+            };
+            Kind::OpenPgp(group.to_string())
+        }
+        Role::VpnKex => match row {
+            Some("openvpn") => Kind::OpenVpn(file.to_string()),
+            Some("strongswan") => Kind::StrongSwan(file.to_string()),
+            _ => Kind::WireGuard(file.to_string()),
+        },
         Role::ManagedVpnKex => Kind::Tailscale,
         Role::Software => return None,
     })
@@ -326,8 +411,10 @@ fn create_key(lead: &str, profile: Profile, mldsa: &str, p384: &str) -> String {
 /// Step that creates a replacement key in a user's `~/.ssh`.
 fn create_user_key(lead: &str, profile: Profile) -> String {
     let mut step = create_key(lead, profile, "ssh-keygen -t mldsa44-ed25519 -f ~/.ssh/id_mldsa", "ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa384");
-    if profile != Profile::Cnsa20Strict {
-        step.push_str("\nFor a service that rejects both, use `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`.");
+    if profile == Profile::ImmediateHybrid {
+        step.push_str("\nGitHub, GitLab, Bitbucket, Codeberg, and stock OpenSSH on Ubuntu 26.04, Debian 13, and macOS do not accept `ssh-mldsa44-ed25519` yet; use ECDSA P-384 (or `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`) for those targets.");
+    } else if profile != Profile::Cnsa20Strict {
+        step.push_str("\nFor a service that rejects ECDSA P-384, use `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa4096`.");
     }
     step
 }
@@ -337,6 +424,16 @@ fn tls_group_target(profile: Profile) -> &'static str {
         Profile::ImmediateHybrid => "X25519MLKEM768",
         Profile::Cnsa20Strict => "MLKEM1024",
         Profile::StopgapNo256Ecc => "SecP384r1MLKEM1024",
+    }
+}
+
+/// Recommended TLS group list including permitted P-384 classical fallback for
+/// public compatibility under `IMMEDIATE_HYBRID`.
+fn tls_group_list(profile: Profile) -> &'static str {
+    match profile {
+        Profile::ImmediateHybrid => "X25519MLKEM768:secp384r1",
+        Profile::Cnsa20Strict => "MLKEM1024",
+        Profile::StopgapNo256Ecc => "SecP384r1MLKEM1024:secp384r1",
     }
 }
 
@@ -385,6 +482,16 @@ fn tailscale_version(snapshot: &Snapshot, target: &str) -> Option<String> {
     })
 }
 
+/// Active Tailscale peers observed falling back to classical WireGuard, if any.
+fn tailscale_classical_peers(snapshot: &Snapshot, target: &str) -> Option<u32> {
+    snapshot.observations.iter().find_map(|o| match &o.facts {
+        Facts::Software { product, version, .. } if o.target == target && product == "TAILSCALE_CLASSICAL_PEERS" => {
+            version.first().copied()
+        }
+        _ => None,
+    })
+}
+
 fn ssh_kex_target(profile: Profile) -> &'static str {
     match profile {
         Profile::ImmediateHybrid => "mlkem768x25519-sha256",
@@ -412,36 +519,63 @@ fn test_and_restart(label: &str) -> String {
     }
 }
 
-/// `Facts::Offer.row` values that name a web server.
+/// `Facts::Offer.row` values that name a web server, proxy, or datastore config.
 const WEB_SERVERS: [&str; 4] = ["nginx", "caddy", "haproxy", "apache"];
+const TLS_CONFIG_SERVERS: [&str; 7] = ["nginx", "caddy", "haproxy", "apache", "envoy", "postgres", "redis"];
 
-/// Web server whose configuration file this is, if recorded.
+/// Server whose configuration file this is, if recorded.
 fn web_server<'a>(snapshot: &'a Snapshot, file: &str) -> Option<&'a str> {
     snapshot.observations.iter().find_map(|o| match &o.facts {
-        Facts::Offer { row, .. } if file_of(&o.locator) == file && WEB_SERVERS.contains(&row.as_str()) => Some(row.as_str()),
+        Facts::Offer { row, .. } if file_of(&o.locator) == file && TLS_CONFIG_SERVERS.contains(&row.as_str()) => Some(row.as_str()),
         _ => None,
     })
 }
 
 /// Step that restricts TLS key exchange (and optionally the protocol version)
-/// for one web server, or for each supported one when it is unknown.
+/// for one server, or for each main web server when it is unknown.
 fn tls_step(server: Option<&str>, profile: Profile, tls13_only: bool) -> String {
     let group = tls_group_target(profile);
+    let list = tls_group_list(profile);
     let version = |directive: &'static str| if tls13_only { directive } else { "" };
     let mut step = if tls13_only {
-        format!("Allow only TLS 1.3, and restrict key exchange to {group}.")
+        format!("Allow only TLS 1.3, and restrict key exchange to {group} (or `{list}` if legacy TLS 1.3 clients need a P-384 fallback).")
+    } else if list != group {
+        format!("Restrict key exchange to {group} (or `{list}` if legacy TLS 1.3 clients need a P-384 fallback).")
     } else {
         format!("Restrict key exchange to {group}.")
     };
-    for s in WEB_SERVERS.into_iter().filter(|s| server.is_none_or(|known| known == *s)) {
+    let targets: Vec<&str> = match server {
+        Some(known) if TLS_CONFIG_SERVERS.contains(&known) => vec![known],
+        _ => WEB_SERVERS.to_vec(),
+    };
+    for s in targets {
         let (place, code) = match s {
-            "nginx" => ("In nginx:", format!("{}ssl_ecdh_curve {group};", version("ssl_protocols TLSv1.3;\n"))),
-            "caddy" => (
-                "In each Caddy site block:",
-                format!("tls {{\n  {}curves {}\n}}", version("protocols tls1.3\n  "), group.to_ascii_lowercase()),
+            "nginx" => ("In nginx:", format!("{}ssl_ecdh_curve {list};", version("ssl_protocols TLSv1.3;\n"))),
+            "caddy" => {
+                let curves = list.split(':').map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
+                ("In each Caddy site block:", format!("tls {{\n  {}curves {curves}\n}}", version("protocols tls1.3\n  ")))
+            }
+            "haproxy" => ("On each HAProxy `bind` line:", format!("{}curves {list}", version("ssl-min-ver TLSv1.3 "))),
+            "envoy" => {
+                let curves = list
+                    .split(':')
+                    .map(|g| if g == "secp384r1" { "\"P-384\"".to_string() } else { format!("\"{g}\"") })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    "In Envoy (`common_tls_context.tls_params`):",
+                    format!("{}ecdh_curves: [{curves}]", version("tls_minimum_protocol_version: TLSv1_3\n")),
+                )
+            }
+            "postgres" => (
+                "In PostgreSQL 18+ (`postgresql.conf`, requires OpenSSL 3.5+):",
+                format!("{}ssl_groups = '{list}'", version("ssl_min_protocol_version = 'TLSv1.3'\n")),
             ),
-            "haproxy" => ("On each HAProxy `bind` line:", format!("{}curves {group}", version("ssl-min-ver TLSv1.3 "))),
-            _ => ("In Apache:", format!("{}SSLOpenSSLConfCmd Groups {group}", version("SSLProtocol TLSv1.3\n"))),
+            "redis" => (
+                "In Redis 8.12+ (`redis.conf`, requires OpenSSL 3.5+):",
+                format!("{}tls-groups {list}", version("tls-protocols \"TLSv1.3\"\n")),
+            ),
+            _ => ("In Apache:", format!("{}SSLOpenSSLConfCmd Groups {list}", version("SSLProtocol TLSv1.3\n"))),
         };
         step.push('\n');
         step.push_str(&fence(place, &code));
@@ -449,13 +583,16 @@ fn tls_step(server: Option<&str>, profile: Profile, tls13_only: bool) -> String 
     step
 }
 
-/// Step that validates a web server's configuration and reloads it.
+/// Step that validates a server's configuration and reloads it.
 fn test_and_reload(server: Option<&str>) -> String {
     match server {
         Some("nginx") => fence("Test the config and reload:", "sudo nginx -t && sudo nginx -s reload"),
         Some("apache") => fence("Test the config and reload:", "sudo apachectl configtest && sudo apachectl graceful"),
         Some("caddy") => "Test the config with `caddy validate`, then reload Caddy.".into(),
         Some("haproxy") => "Test the config with `haproxy -c -f <config>`, then reload HAProxy.".into(),
+        Some("envoy") => "Validate with `envoy --mode validate -c <config>`, then reload Envoy.".into(),
+        Some("postgres") => "Reload PostgreSQL (`SELECT pg_reload_conf();` or `systemctl reload postgresql`).".into(),
+        Some("redis") => "Reload Redis TLS config or restart the Redis service.".into(),
         _ => "Test the config (`nginx -t`, `caddy validate`, `haproxy -c -f <config>` or `apachectl configtest`), then reload.".into(),
     }
 }
@@ -501,19 +638,25 @@ fn domain_for(kind: &Kind) -> Domain {
         Kind::TrustStore(_) | Kind::Certificates => Domain::Certificates,
         Kind::Tailscale => Domain::Tailscale,
         Kind::WireGuard(_) => Domain::WireGuard,
+        Kind::OpenVpn(_) | Kind::StrongSwan(_) => Domain::Vpn,
         Kind::AgeKeys(_) => Domain::Age,
+        Kind::GitSigning(_) | Kind::OpenPgp(_) => Domain::Signing,
     }
 }
 
 fn remediation(kind: &Kind, fs: &[&Finding], profile: Profile) -> Remediation {
     match kind {
-        Kind::SshKex(_) | Kind::SshClient | Kind::TlsKex(_) => Remediation::Automatic,
-        Kind::WebConfig(_) => {
+        Kind::SshKex(_) | Kind::SshClient | Kind::TlsKex(_) | Kind::StrongSwan(_) => Remediation::Automatic,
+        Kind::WebConfig(_) | Kind::OpenVpn(_) => {
             let has_cert = fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile));
             if has_cert { Remediation::OperatorAction } else { Remediation::Automatic }
         }
         Kind::Tailscale => {
-            if has(fs, "KEX_X25519MLKEM768") { Remediation::OperatorAction } else { Remediation::Automatic }
+            if has(fs, "KEX_X25519MLKEM768") && !has(fs, "KEX_X25519") {
+                Remediation::OperatorAction
+            } else {
+                Remediation::Automatic
+            }
         }
         Kind::SshHostKeys(_)
         | Kind::SshUserKeyTypes(_)
@@ -526,7 +669,9 @@ fn remediation(kind: &Kind, fs: &[&Finding], profile: Profile) -> Remediation {
         | Kind::TlsCert(_)
         | Kind::UserCa(_)
         | Kind::AgeKeys(_)
-        | Kind::WireGuard(_) => Remediation::OperatorAction,
+        | Kind::WireGuard(_)
+        | Kind::GitSigning(_)
+        | Kind::OpenPgp(_) => Remediation::OperatorAction,
     }
 }
 
@@ -785,7 +930,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 fix.push("Test the server directly, bypassing firewalls and load balancers. If the post-quantum handshake works there, a device in between is dropping it.".into());
             }
             if !hybrid {
-                fix.push(format!("This server does not negotiate {group}. Upgrade its TLS library to OpenSSL 3.5.10+ (LTS) or 4.x, Go 1.24+, or rustls 0.23.27+."));
+                fix.push(format!("This server does not negotiate {group}. Upgrade its TLS library to OpenSSL 3.5.10+ (LTS) or 4.x, Go 1.24+ (1.26+ also defaults to SecP384r1MLKEM1024; avoid custom `tls.Config.CurvePreferences` that strip it), or rustls 0.23.48+ with aws-lc-rs."));
             }
             fix.push(tls_step(None, profile, legacy));
             fix.push(test_and_reload(None));
@@ -800,7 +945,11 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 } else {
                     format!("Restrict key exchange to {group}")
                 },
-                caution: Some("Clients without post-quantum support will not connect.".into()),
+                caution: Some(if profile == Profile::ImmediateHybrid {
+                    "Clients without post-quantum support will not connect unless you keep `secp384r1` (P-384) as a classical fallback.".into()
+                } else {
+                    "Clients without post-quantum support will not connect.".into()
+                }),
                 details,
                 fix,
             }
@@ -816,7 +965,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 })
                 .collect();
             if p256_ca {
-                details.push("Chrome 164 and Edge will distrust TLS chains with ECDSA P-256 CA/intermediate keys starting March 15, 2027.".into());
+                details.push("Chrome 164 and Edge hard-block TLS chains with ECDSA P-256 CA/intermediate keys starting March 15, 2027 (leaf P-256 keys are not hard-blocked on that date, though rotating them is strongly recommended).".into());
             }
             let fix = match profile {
                 Profile::Cnsa20Strict => vec!["Reissue the certificate with an ML-DSA-87 key from a CA whose chain is also ML-DSA-87.".into()],
@@ -825,9 +974,9 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     if p256_ca {
                         "Switch to a P-384 or RSA 3072+ CA chain before Chrome and Edge distrust ECDSA P-256 CA keys on March 15, 2027.".into()
                     } else {
-                        "If the issuing certificate is weak, choose a CA chain with P-384 or RSA 3072+ keys (Chrome and Edge distrust ECDSA P-256 CA keys from March 15, 2027).".into()
+                        "If the issuing certificate uses ECDSA P-256, switch to a P-384 or RSA 3072+ CA chain (Chrome and Edge hard-block P-256 CA keys from March 15, 2027).".into()
                     },
-                    "Prepare to move to ML-DSA or Merkle Tree Certificates as CAs roll them out (Let's Encrypt targets GA in Feb 2027).".into(),
+                    "For public websites, prepare ACME clients for Merkle Tree Certificates (Let's Encrypt targets GA in Feb 2027); for private PKI, use ML-DSA (RFC 9881) or composite ML-DSA (RFC 10073).".into(),
                 ],
             };
             Text {
@@ -888,7 +1037,11 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 } else {
                     format!("Set key exchange to {group}")
                 },
-                caution: Some("Clients without post-quantum support will not connect.".into()),
+                caution: Some(if profile == Profile::ImmediateHybrid {
+                    "Clients without post-quantum support will not connect unless you keep `secp384r1` (P-384) as a classical fallback.".into()
+                } else {
+                    "Clients without post-quantum support will not connect.".into()
+                }),
                 details,
                 fix,
             }
@@ -951,7 +1104,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             caution: Some("Keep the old identity until nothing is encrypted to it.".into()),
             details: vec![
                 join_weak(&weak, true),
-                "Files encrypted to these identities can be recorded now and decrypted later. Copies elsewhere (backups, git history) stay exposed.".into(),
+                "Files encrypted to these identities can be recorded now and decrypted later. Mixing classical and post-quantum recipients on the same file still exposes the file key.".into(),
             ],
             fix: vec![
                 format!(
@@ -959,7 +1112,8 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     fence("Create a post-quantum identity with age 1.4+ or rage 0.13+:", "age-keygen -o keys-pq.txt"),
                     fence("On age 1.3:", "age-keygen -pq -o keys-pq.txt"),
                 ),
-                "Re-encrypt to the new recipient. With sops (later than v3.11.0, which bundles age 1.3.1+): add the `age1pq1…` recipient to .sops.yaml, run `sops updatekeys <file>` for each file, then remove the old recipient and run it again.".into(),
+                "Re-encrypt to the new recipient only, then verify with `age-inspect <file>` (age 1.4+) that no classical stanza remains.".into(),
+                "With sops (later than v3.11.0, which bundles age 1.3.1+): add the `age1pq1…` recipient to .sops.yaml, run `sops updatekeys <file>` for each file, then remove the old recipient and run it again. Rotate the underlying secrets if older git commits still hold classical-wrapped keys.".into(),
             ],
         },
         Kind::WireGuard(file) => Text {
@@ -973,9 +1127,96 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 "Or run Rosenpass alongside WireGuard to rotate pre-shared keys with ML-KEM.".into(),
             ],
         },
+        Kind::OpenVpn(file) => {
+            let list = tls_group_list(profile);
+            let has_cert = fs.iter().any(|f| matches!(f.role, Role::TlsLeaf | Role::TlsChain) && actionable(f, profile));
+            let mut fix = vec![
+                fence(
+                    "On OpenVPN 2.7+ (linked against OpenSSL 3.5+):",
+                    &format!("tls-version-min 1.3\ntls-groups {list}"),
+                ),
+                "Add `tls-crypt` or `tls-crypt-v2` if you need an interim symmetric pre-shared key layer for older peers.".into(),
+            ];
+            if has_cert {
+                fix.push("Replace the OpenVPN certificate key with ECDSA P-384, RSA 3072+, or ML-DSA.".into());
+            }
+            Text {
+                title: format!("Weak TLS settings in OpenVPN config {}", tilde(file)),
+                summary: format!("Set `tls-groups {list}` on OpenVPN 2.7+"),
+                caution: Some("Both client and server must run OpenVPN 2.7+ with OpenSSL 3.5+ to negotiate hybrid ML-KEM.".into()),
+                details: vec![join_weak(&weak, false)],
+                fix,
+            }
+        }
+        Kind::StrongSwan(file) => {
+            let proposal = match profile {
+                Profile::ImmediateHybrid => "aes256gcm16-prfsha384-x25519-ke1_mlkem768",
+                Profile::Cnsa20Strict | Profile::StopgapNo256Ecc => "aes256gcm16-prfsha384-ecp384-ke1_mlkem1024",
+            };
+            Text {
+                title: format!("Weak IKE key exchange in {}", tilde(file)),
+                summary: "Use RFC 9370 hybrid ML-KEM proposals on strongSwan 6.1+".into(),
+                caution: Some("Both peers must support IKEv2 multiple key exchanges (RFC 9370, strongSwan 6.0+ / 6.1+).".into()),
+                details: vec![join_weak(&weak, false)],
+                fix: vec![
+                    fence("Set hybrid IKEv2 proposals in swanctl.conf (disable IKEv1):", &format!("version = 2\nproposals = {proposal}")),
+                    fence("Reload strongSwan:", "sudo swanctl --load-all"),
+                ],
+            }
+        }
+        Kind::GitSigning(file) => Text {
+            title: format!("Weak Git signing key configured in {}", tilde(file)),
+            summary: "Rotate `user.signingkey` to ECDSA P-384 or ML-DSA".into(),
+            caution: None,
+            details: vec![join_weak(&weak, false)],
+            fix: vec![
+                create_user_key("Create a replacement signing key.", profile),
+                fence("Update Git to use the new key:", "git config --global user.signingkey ~/.ssh/id_ecdsa384.pub"),
+                "Register the new key as a Signing Key on GitHub/GitLab (and update your `allowed_signers` file if you verify commits locally).".into(),
+            ],
+        },
+        Kind::OpenPgp(file) => {
+            let secret = fs.iter().any(|f| f.verdict != Verdict::Unknown);
+            Text {
+                title: format!("Weak OpenPGP keys in {}", tilde(file)),
+                summary: if secret {
+                    "Generate a post-quantum OpenPGP key (RFC 9980)".into()
+                } else {
+                    "Verify whether these OpenPGP keys are still relied on".into()
+                },
+                caution: None,
+                details: vec![join_weak(&weak, true)],
+                fix: vec![
+                    "Migrate to RFC 9980 post-quantum OpenPGP keys (`ML-DSA-65 + Ed25519` / `ML-KEM-768 + X25519`) using Sequoia (`sq`, built with OpenSSL 3.5+ backend) or GnuPG 2.5.x hybrid keys.".into(),
+                    "Keep old keys only to verify historical signatures or decrypt archives until re-encrypted.".into(),
+                ],
+            }
+        }
         Kind::Tailscale => {
-            let ver = fs.first().and_then(|f| tailscale_version(snapshot, &f.target));
-            if has(fs, "KEX_X25519MLKEM768") {
+            let target = fs.first().map(|f| f.target.as_str()).unwrap_or_default();
+            let ver = tailscale_version(snapshot, target);
+            let classical_peers = tailscale_classical_peers(snapshot, target);
+            if has(fs, "KEX_X25519MLKEM768") && has(fs, "KEX_X25519") {
+                let n = classical_peers.unwrap_or(1) as usize;
+                let running = match &ver {
+                    Some(v) => format!("This node runs Tailscale {v} (ML-KEM-768 capable), but {} active {} fell back to classical WireGuard (`wg-v1`).", n, if n == 1 { "peer" } else { "peers" }),
+                    None => format!("{} active Tailscale {} fell back to classical WireGuard (`wg-v1`).", n, if n == 1 { "peer" } else { "peers" }),
+                };
+                Text {
+                    title: format!("Tailscale has {} falling back to classical key exchange", plural(n, "active peer", "active peers")),
+                    summary: "Upgrade classical peers to Tailscale 1.106.3 or later".into(),
+                    caution: None,
+                    details: vec![
+                        running,
+                        "Tailscale's ML-KEM-768 covers peer-to-peer WireGuard tunnels; control-plane connections, Tailnet Lock (Ed25519), and `tailscale cert` remain classical.".into(),
+                    ],
+                    fix: vec![
+                        fence("Find peers missing `hybrid-pq`:", "tailscale status --verbose"),
+                        "Upgrade those peers to Tailscale 1.106.3 or later (`tailscale update`, OS package manager, or app store).".into(),
+                        "Until every peer is upgraded, keep using post-quantum SSH and TLS inside the tunnel.".into(),
+                    ],
+                }
+            } else if has(fs, "KEX_X25519MLKEM768") {
                 let running = match &ver {
                     Some(v) => format!("Running Tailscale {v}, which negotiates ML-KEM-768 + X25519 (Noise IKhfs) with peers on 1.106.3+."),
                     None => "Tailscale negotiates ML-KEM-768 + X25519 (Noise IKhfs) with supported peers.".into(),
@@ -989,7 +1230,11 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     title: "Tailscale uses hybrid ML-KEM-768 + X25519, which does not meet this profile".into(),
                     summary: "Record a risk decision or add a compliant layer".into(),
                     caution: None,
-                    details: vec![running, why.into()],
+                    details: vec![
+                        running,
+                        why.into(),
+                        "Control-plane connections, Tailnet Lock (Ed25519), and `tailscale cert` remain classical.".into(),
+                    ],
                     fix: vec![
                         "Tailscale currently offers ML-KEM-768 + X25519 only (not standalone ML-KEM-1024 or P-384).".into(),
                         "Record a scoped, expiring risk decision if acceptable, or layer profile-compliant SSH/TLS inside the tunnel.".into(),
@@ -1007,7 +1252,10 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                         None => "Upgrade to 1.106.3 or later".into(),
                     },
                     caution: None,
-                    details: vec![format!("{running}; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or later.")],
+                    details: vec![
+                        format!("{running}; post-quantum ML-KEM-768 (Noise IKhfs) WireGuard handshakes require Tailscale 1.106.3 or later."),
+                        "Note: Tailscale 1.106.3+ upgrades peer-to-peer WireGuard tunnels; control-plane connections, Tailnet Lock (Ed25519), and `tailscale cert` remain classical.".into(),
+                    ],
                     fix: vec![
                         fence("Upgrade Tailscale on this machine to 1.106.3 or later, here or with your package manager or app store:", "tailscale update"),
                         "Upgrade all peers in your tailnet too. Connections to older peers silently fall back to classical X25519 (Tailscale 1.106.4+ shows `hybrid-pq` per peer in `tailscale status --verbose`).".into(),

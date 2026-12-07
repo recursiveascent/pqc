@@ -26,6 +26,9 @@ impl Server {
             Server::Caddy => "caddy",
             Server::Haproxy => "haproxy",
             Server::Apache => "apache",
+            Server::Envoy => "envoy",
+            Server::Postgres => "postgres",
+            Server::Redis => "redis",
         }
     }
 }
@@ -45,6 +48,19 @@ const LOCATIONS: &[(Server, &str)] = &[
     (Server::Apache, "/etc/httpd/conf/httpd.conf"),
     (Server::Apache, "/usr/local/etc/apache24/httpd.conf"),
     (Server::Apache, "/opt/homebrew/etc/httpd/httpd.conf"),
+    (Server::Envoy, "/etc/envoy/envoy.yaml"),
+    (Server::Envoy, "/usr/local/etc/envoy/envoy.yaml"),
+    (Server::Envoy, "/opt/homebrew/etc/envoy/envoy.yaml"),
+    (Server::Postgres, "/var/lib/postgresql/data/postgresql.conf"),
+    (Server::Postgres, "/var/lib/pgsql/data/postgresql.conf"),
+    (Server::Postgres, "/opt/homebrew/var/postgresql@18/postgresql.conf"),
+    (Server::Postgres, "/opt/homebrew/var/postgresql@17/postgresql.conf"),
+    (Server::Postgres, "/opt/homebrew/var/postgresql@16/postgresql.conf"),
+    (Server::Postgres, "/usr/local/var/postgres/postgresql.conf"),
+    (Server::Redis, "/etc/redis/redis.conf"),
+    (Server::Redis, "/etc/redis.conf"),
+    (Server::Redis, "/usr/local/etc/redis.conf"),
+    (Server::Redis, "/opt/homebrew/etc/redis.conf"),
 ];
 
 const MAX_INCLUDE_DEPTH: u32 = 8;
@@ -53,11 +69,27 @@ const MAX_NESTING: usize = 64;
 
 /// Standard config locations that exist on this machine.
 pub(crate) fn discover() -> Vec<(Server, PathBuf)> {
-    LOCATIONS
+    let mut out: Vec<(Server, PathBuf)> = LOCATIONS
         .iter()
         .filter(|(_, p)| Path::new(p).is_file())
         .map(|(s, p)| (*s, PathBuf::from(p)))
-        .collect()
+        .collect();
+    // Debian/Ubuntu place PostgreSQL configs under /etc/postgresql/<ver>/<cluster>/postgresql.conf.
+    if let Ok(vers) = fs::read_dir("/etc/postgresql") {
+        let mut pg = vec![];
+        for v in vers.filter_map(|e| e.ok()).map(|e| e.path()) {
+            if let Ok(clusters) = fs::read_dir(&v) {
+                for c in clusters.filter_map(|e| e.ok()).map(|e| e.path().join("postgresql.conf")) {
+                    if c.is_file() {
+                        pg.push(c);
+                    }
+                }
+            }
+        }
+        pg.sort();
+        out.extend(pg.into_iter().map(|p| (Server::Postgres, p)));
+    }
+    out
 }
 
 /// Record the TLS settings of one web server's configuration and its includes.
@@ -83,6 +115,9 @@ pub(crate) fn collect(target: &str, server: Server, path: &Path, policy: &Policy
                 w.site(&file, line, &t.or(&a.server), None);
             }
         }
+        Server::Envoy => envoy(&mut w, path, dir, &text),
+        Server::Postgres => postgres(&mut w, path, dir, &text, 0),
+        Server::Redis => redis(&mut w, path, dir, &text, 0),
     }
 }
 
@@ -322,15 +357,15 @@ fn groups_key(k: &str) -> bool {
     k.eq_ignore_ascii_case("groups") || k.eq_ignore_ascii_case("curves")
 }
 
-/// IANA TLS supported-group code for an OpenSSL, Go or Caddy group name.
-fn group_code(name: &str) -> Option<&'static str> {
+/// IANA TLS supported-group code for an OpenSSL, Go, Envoy or Caddy group name.
+pub(crate) fn group_code(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "x25519mlkem768" => "4588",
-        "secp256r1mlkem768" => "4587",
-        "secp384r1mlkem1024" => "4589",
-        "mlkem512" => "512",
-        "mlkem768" => "513",
-        "mlkem1024" => "514",
+        "x25519mlkem768" | "x25519_mlkem768" => "4588",
+        "secp256r1mlkem768" | "secp256r1_mlkem768" => "4587",
+        "secp384r1mlkem1024" | "secp384r1_mlkem1024" => "4589",
+        "mlkem512" | "ml-kem-512" => "512",
+        "mlkem768" | "ml-kem-768" => "513",
+        "mlkem1024" | "ml-kem-1024" => "514",
         "x25519" => "29",
         "x448" => "30",
         "prime256v1" | "secp256r1" | "p-256" | "p256" => "23",
@@ -345,14 +380,14 @@ fn group_code(name: &str) -> Option<&'static str> {
     })
 }
 
-/// TLS protocol version code for nginx, Caddy, HAProxy and Apache spellings.
-fn version_code(name: &str) -> Option<u16> {
+/// TLS protocol version code for nginx, Caddy, HAProxy, Apache, Envoy, Postgres and Redis spellings.
+pub(crate) fn version_code(name: &str) -> Option<u16> {
     Some(match name.to_ascii_lowercase().as_str() {
         "sslv3" => 768,
-        "tlsv1" | "tlsv1.0" | "tls1.0" | "tlsv10" => 769,
-        "tlsv1.1" | "tls1.1" | "tlsv11" => 770,
-        "tlsv1.2" | "tls1.2" | "tlsv12" => 771,
-        "tlsv1.3" | "tls1.3" | "tlsv13" => 772,
+        "tlsv1" | "tlsv1.0" | "tls1.0" | "tlsv10" | "tlsv1_0" | "1.0" => 769,
+        "tlsv1.1" | "tls1.1" | "tlsv11" | "tlsv1_1" | "1.1" => 770,
+        "tlsv1.2" | "tls1.2" | "tlsv12" | "tlsv1_2" | "1.2" => 771,
+        "tlsv1.3" | "tls1.3" | "tlsv13" | "tlsv1_3" | "1.3" => 772,
         _ => return None,
     })
 }
@@ -785,6 +820,294 @@ fn apache_protocols(args: &[String]) -> Vec<u16> {
     set.into_iter().collect()
 }
 
+fn yaml_unquote(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn strip_hash_comment(line: &str) -> &str {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), ch) if ch == q => quote = None,
+            (None, '#') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Envoy YAML: extract `ecdh_curves`, `tls_minimum_protocol_version`,
+/// `tls_maximum_protocol_version`, and `certificate_chain.filename` per
+/// `common_tls_context` block.
+fn envoy(w: &mut Walk, path: &Path, dir: &Path, text: &str) {
+    struct Block {
+        indent: usize,
+        line: usize,
+        tls: Tls,
+        min_ver: Option<u16>,
+        max_ver: Option<u16>,
+        in_curves: Option<usize>,
+        in_cert_chain: Option<usize>,
+    }
+    let flush = |w: &mut Walk, mut b: Block| {
+        if b.min_ver.is_some() || b.max_ver.is_some() {
+            let min = b.min_ver.unwrap_or(771);
+            let max = b.max_ver.unwrap_or(772);
+            if min <= max {
+                b.tls.versions = Some((min..=max).collect());
+            }
+        }
+        if b.tls.groups.is_some() || b.tls.versions.is_some() || b.tls.certs.is_some() {
+            w.site(path, b.line, &b.tls, None);
+        }
+    };
+    let mut cur: Option<Block> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let clean = strip_hash_comment(raw);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        if let Some(b) = &cur
+            && indent <= b.indent
+            && !(trimmed.starts_with('-') && indent == b.indent)
+        {
+            flush(w, cur.take().unwrap());
+        }
+        let content = trimmed.strip_prefix('-').map(str::trim_start).unwrap_or(trimmed);
+        if content.starts_with("common_tls_context:") {
+            if let Some(b) = cur.take() {
+                flush(w, b);
+            }
+            cur = Some(Block {
+                indent,
+                line: line_no,
+                tls: Tls::default(),
+                min_ver: None,
+                max_ver: None,
+                in_curves: None,
+                in_cert_chain: None,
+            });
+            continue;
+        }
+        let Some(b) = &mut cur else { continue };
+        if let Some(ci) = b.in_curves {
+            if trimmed.starts_with('-') && indent >= ci {
+                let item = yaml_unquote(trimmed.trim_start_matches('-'));
+                if !item.is_empty() {
+                    b.tls.groups.get_or_insert_with(Vec::new).push(item.to_string());
+                }
+                continue;
+            } else if indent <= ci {
+                b.in_curves = None;
+            }
+        }
+        if let Some(ci) = b.in_cert_chain
+            && indent <= ci
+        {
+            b.in_cert_chain = None;
+        }
+        let Some((k, v)) = content.split_once(':') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "ecdh_curves" => {
+                if val.starts_with('[') && val.ends_with(']') {
+                    let inner = &val[1..val.len() - 1];
+                    let items: Vec<String> = inner
+                        .split(',')
+                        .map(yaml_unquote)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    if !items.is_empty() {
+                        b.tls.groups = Some(items);
+                    }
+                } else if val.is_empty() {
+                    b.in_curves = Some(indent);
+                }
+            }
+            "tls_minimum_protocol_version" => b.min_ver = version_code(yaml_unquote(val)),
+            "tls_maximum_protocol_version" => b.max_ver = version_code(yaml_unquote(val)),
+            "certificate_chain" => b.in_cert_chain = Some(indent),
+            "filename" if b.in_cert_chain.is_some() => {
+                let f = yaml_unquote(val);
+                if !f.is_empty() {
+                    b.tls.certs.get_or_insert_with(Vec::new).push((dir.join(f), false));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(b) = cur {
+        flush(w, b);
+    }
+}
+
+/// PostgreSQL `postgresql.conf`: reads `ssl`, `ssl_groups` (PG 18+),
+/// `ssl_ecdh_curve`, `ssl_min_protocol_version`, `ssl_max_protocol_version`,
+/// `ssl_cert_file`, and `include` directives.
+fn postgres(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
+    struct Pg {
+        ssl: Option<bool>,
+        groups: Option<Vec<String>>,
+        ecdh_curve: Option<Vec<String>>,
+        min_ver: Option<u16>,
+        max_ver: Option<u16>,
+        cert: Option<PathBuf>,
+        line: usize,
+    }
+    fn parse_pg(w: &mut Walk, pg: &mut Pg, dir: &Path, text: &str, depth: u32) {
+        for (idx, raw) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let clean = strip_hash_comment(raw).trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let (k, v) = if let Some((k, v)) = clean.split_once('=') {
+                (k.trim(), yaml_unquote(v))
+            } else if let Some((k, v)) = clean.split_once(char::is_whitespace) {
+                (k.trim(), yaml_unquote(v))
+            } else {
+                continue;
+            };
+            let k = k.to_ascii_lowercase();
+            match k.as_str() {
+                "include" | "include_if_exists" if depth < MAX_INCLUDE_DEPTH => {
+                    for (f, inc) in w.include(&dir.join(v), k == "include", depth) {
+                        parse_pg(w, pg, f.parent().unwrap_or(dir), &inc, depth + 1);
+                    }
+                }
+                "ssl" => {
+                    pg.ssl = Some(matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"));
+                    if pg.line == 0 {
+                        pg.line = line_no;
+                    }
+                }
+                "ssl_groups" => {
+                    let gs = list(v, ':');
+                    if !gs.is_empty() {
+                        pg.groups = Some(gs);
+                        pg.line = line_no;
+                    }
+                }
+                "ssl_ecdh_curve" => {
+                    let gs = list(v, ':');
+                    if !gs.is_empty() {
+                        pg.ecdh_curve = Some(gs);
+                        if pg.line == 0 {
+                            pg.line = line_no;
+                        }
+                    }
+                }
+                "ssl_min_protocol_version" => {
+                    pg.min_ver = version_code(v);
+                    if pg.line == 0 {
+                        pg.line = line_no;
+                    }
+                }
+                "ssl_max_protocol_version" => {
+                    pg.max_ver = version_code(v);
+                }
+                "ssl_cert_file" if !v.is_empty() => {
+                    pg.cert = Some(dir.join(v));
+                    if pg.line == 0 {
+                        pg.line = line_no;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut pg = Pg { ssl: None, groups: None, ecdh_curve: None, min_ver: None, max_ver: None, cert: None, line: 0 };
+    parse_pg(w, &mut pg, dir, text, depth);
+    if pg.ssl == Some(false) {
+        return;
+    }
+    let groups = pg.groups.or(pg.ecdh_curve);
+    let versions = if pg.min_ver.is_some() || pg.max_ver.is_some() {
+        let min = pg.min_ver.unwrap_or(771);
+        let max = pg.max_ver.unwrap_or(772);
+        (min <= max).then(|| (min..=max).collect())
+    } else {
+        None
+    };
+    let certs = pg.cert.map(|p| vec![(p, false)]);
+    if pg.ssl == Some(true) || groups.is_some() || versions.is_some() || certs.is_some() {
+        let t = Tls { groups, versions, certs };
+        if t.groups.is_some() || t.versions.is_some() || t.certs.is_some() {
+            w.site(path, pg.line.max(1), &t, None);
+        }
+    }
+}
+
+/// Redis `redis.conf`: reads `tls-port`, `tls-groups`, `tls-protocols`,
+/// `tls-cert-file`, and `include`.
+fn redis(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
+    struct Rd {
+        tls_port: bool,
+        tls: Tls,
+        line: usize,
+    }
+    fn parse_redis(w: &mut Walk, rd: &mut Rd, dir: &Path, text: &str, depth: u32) {
+        let Some(stmts) = statements(text, false) else { return };
+        for s in stmts {
+            let Some((k, args)) = s.words.split_first() else { continue };
+            match (k.to_ascii_lowercase().as_str(), args) {
+                ("include", [p]) if depth < MAX_INCLUDE_DEPTH => {
+                    for (f, inc) in w.include(&dir.join(p), false, depth) {
+                        parse_redis(w, rd, f.parent().unwrap_or(dir), &inc, depth + 1);
+                    }
+                }
+                ("tls-port", [p]) => {
+                    rd.tls_port = p.parse::<u16>().is_ok_and(|n| n > 0);
+                    if rd.line == 0 {
+                        rd.line = s.line;
+                    }
+                }
+                ("tls-groups", [v]) => {
+                    let gs = list(v, ':');
+                    if !gs.is_empty() {
+                        rd.tls.groups = Some(gs);
+                        rd.line = s.line;
+                    }
+                }
+                ("tls-protocols", args) => {
+                    let vs: Vec<u16> = args.iter().flat_map(|a| a.split_whitespace()).filter_map(version_code).collect();
+                    if !vs.is_empty() {
+                        rd.tls.versions = Some(vs);
+                        if rd.line == 0 {
+                            rd.line = s.line;
+                        }
+                    }
+                }
+                ("tls-cert-file", [p]) => {
+                    rd.tls.certs = Some(vec![(dir.join(p), false)]);
+                    if rd.line == 0 {
+                        rd.line = s.line;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut rd = Rd { tls_port: false, tls: Tls::default(), line: 0 };
+    parse_redis(w, &mut rd, dir, text, depth);
+    if (rd.tls_port || rd.tls.groups.is_some() || rd.tls.versions.is_some() || rd.tls.certs.is_some())
+        && (rd.tls.groups.is_some() || rd.tls.versions.is_some() || rd.tls.certs.is_some())
+    {
+        w.site(path, rd.line.max(1), &rd.tls, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1323,43 @@ mod tests {
         let ev = run(Server::Nginx, &main);
         assert!(ev.observations.is_empty());
         assert!(ev.coverage.iter().any(|c| c.gap() && c.check == Check::ArtifactParse && c.reason == Reason::ParseError));
+    }
+
+    #[test]
+    fn envoy_postgres_and_redis_configs_parsed_and_evaluated() {
+        let d = tmpdir("services");
+        let envoy_cfg = d.join("envoy.yaml");
+        fs::write(
+            &envoy_cfg,
+            "static_resources:\n  listeners:\n  - filter_chains:\n    - transport_socket:\n        typed_config:\n          common_tls_context:\n            tls_params:\n              tls_minimum_protocol_version: TLSv1_2\n              ecdh_curves:\n                - X25519MLKEM768\n                - X25519\n            tls_certificates:\n              - certificate_chain:\n                  filename: certs/ec.pem\n",
+        )
+        .unwrap();
+        let ev = run(Server::Envoy, &envoy_cfg);
+        assert_eq!(facts(&ev), vec![kex("4588"), kex("29"), ver("771"), ver("772"), (Role::TlsLeaf, P256.into(), None)]);
+        assert!(rules(ev).contains("PQ_SILENT_FALLBACK"));
+
+        // PostgreSQL 18 ssl_groups with permitted P-384 fallback passes IMMEDIATE_HYBRID.
+        let pg_ok = d.join("postgresql.conf");
+        fs::write(
+            &pg_ok,
+            "ssl = on\nssl_min_protocol_version = 'TLSv1.3'\nssl_groups = 'X25519MLKEM768:secp384r1'\n",
+        )
+        .unwrap();
+        let ev = run(Server::Postgres, &pg_ok);
+        assert_eq!(facts(&ev), vec![kex("4588"), kex("24"), ver("772")]);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), Policy::embedded(), Profile::ImmediateHybrid);
+        assert_eq!(crate::policy::disposition(&a, &[], 0, false).status, crate::policy::GateStatus::Pass);
+
+        // PostgreSQL <18 weak ssl_ecdh_curve fails.
+        let pg_bad = d.join("postgresql-weak.conf");
+        fs::write(&pg_bad, "ssl = on\nssl_ecdh_curve = 'prime256v1'\n").unwrap();
+        assert!(rules(run(Server::Postgres, &pg_bad)).contains("KEX_P256"));
+
+        // Redis TLS config.
+        let rd_bad = d.join("redis.conf");
+        fs::write(&rd_bad, "tls-port 6379\ntls-protocols \"TLSv1.2 TLSv1.3\"\ntls-groups X25519:prime256v1\n").unwrap();
+        let ev = run(Server::Redis, &rd_bad);
+        assert_eq!(facts(&ev), vec![kex("29"), kex("23"), ver("771"), ver("772")]);
+        assert!(rules(ev).contains("TLS_LEGACY_VERSION"));
     }
 }

@@ -52,6 +52,15 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     for p in &spec.wireguard {
         wireguard(&mut c, p);
     }
+    for p in &spec.openvpn {
+        openvpn(&mut c, p);
+    }
+    for p in &spec.strongswan {
+        strongswan(&mut c, p);
+    }
+    for p in &spec.git_configs {
+        git_config(&mut c, p);
+    }
     for w in &spec.web {
         super::webconf::collect(target, w.server, &w.config, policy, c.ev);
     }
@@ -64,11 +73,8 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
                 provenance: "tailscale-status".into(),
             });
         }
-        let raw = if spec.tailscale_version.as_deref().is_some_and(tailscale_supports_pqc) {
-            "tailscale-mlkem768x25519"
-        } else {
-            "wireguard"
-        };
+        let supports_pq = spec.tailscale_version.as_deref().is_some_and(tailscale_supports_pqc);
+        let raw = if supports_pq { "tailscale-mlkem768x25519" } else { "wireguard" };
         let alg = c.policy.recognize("vpn-kex", raw);
         c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
             row: "tailscale".into(),
@@ -77,6 +83,21 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
             selected: Some(alg),
             outcome: Outcome::Configured,
         });
+        if supports_pq && let Some(n) = spec.tailscale_classical_peers.filter(|&n| n > 0) {
+            c.ev.observe(target, &ctx, "tailscale", Role::Software, Facts::Software {
+                product: "TAILSCALE_CLASSICAL_PEERS".into(),
+                version: vec![n],
+                provenance: "tailscale-status".into(),
+            });
+            let peer_alg = c.policy.recognize("vpn-kex", "tailscale-peer-classical");
+            c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
+                row: "tailscale-peer".into(),
+                axis: Axis::Kex,
+                offered: vec![],
+                selected: Some(peer_alg),
+                outcome: Outcome::Configured,
+            });
+        }
         c.ev.cover(target, &ctx, "tailscale", Check::Scope, true, true, Reason::Ok);
     }
     let empty = spec.roots.is_empty()
@@ -85,6 +106,9 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         && spec.sshd_t.is_none()
         && spec.ssh_g.is_none()
         && spec.wireguard.is_empty()
+        && spec.openvpn.is_empty()
+        && spec.strongswan.is_empty()
+        && spec.git_configs.is_empty()
         && spec.web.is_empty()
         && !spec.tailscale
         && spec.tailscale_version.is_none();
@@ -216,6 +240,17 @@ fn file(c: &mut Ctx, path: &Path, len: u64, trust_set: Option<&H>) {
         known_hosts(c, &ctx, &loc, &text)
     } else if text.contains("AGE-SECRET-KEY-") {
         age_identities(c, &ctx, &loc, &text)
+    } else if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+        || text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----")
+    {
+        openpgp_armored(c, &ctx, &loc, &text)
+    } else if bytes.get(8..12) == Some(b"KBXf") {
+        openpgp_kbx(c, &ctx, &loc, &bytes)
+    } else if (name.ends_with(".pgp") || name.ends_with(".gpg") || loc.contains("pgp.cert.d"))
+        && !name.contains("trustdb")
+        && looks_like_openpgp(&bytes)
+    {
+        openpgp_packets(c, &ctx, &loc, &bytes)
     } else if text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
         openssh_private(c, &ctx, &loc, &text, role)
     } else if text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
@@ -680,6 +715,536 @@ fn offer(c: &mut Ctx, ctx: &H, loc: &str, role: Role, axis: Axis, alg: String) {
     );
 }
 
+/// OpenVPN configuration: checks explicit `tls-groups`, `ecdh-curve`,
+/// `tls-version-min`, `tls-crypt` / `tls-crypt-v2`, and `cert`.
+fn openvpn(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let fctx = context("openvpn", &[&loc]);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, false, io_reason(&e));
+            return;
+        }
+    };
+    c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let mut in_block: Option<&str> = None;
+    let mut has_tls_crypt = false;
+    let mut groups: Vec<(usize, String)> = vec![];
+    let mut min_ver: Option<(usize, u16)> = None;
+    let mut cert_path: Option<(usize, PathBuf)> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let trimmed = raw.trim();
+        if let Some(tag) = in_block {
+            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+                in_block = None;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.starts_with("</") {
+            let tag = &trimmed[1..trimmed.len() - 1];
+            if tag.eq_ignore_ascii_case("tls-crypt") || tag.eq_ignore_ascii_case("tls-crypt-v2") {
+                has_tls_crypt = true;
+            }
+            in_block = match tag.to_ascii_lowercase().as_str() {
+                "key" => Some("key"),
+                "cert" => Some("cert"),
+                "ca" => Some("ca"),
+                "tls-auth" => Some("tls-auth"),
+                "tls-crypt" => Some("tls-crypt"),
+                "tls-crypt-v2" => Some("tls-crypt-v2"),
+                _ => None,
+            };
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let key_lc = key.to_ascii_lowercase();
+        let rest: Vec<&str> = parts.collect();
+        match key_lc.as_str() {
+            "tls-groups" => {
+                if let Some(arg) = rest.first() {
+                    let arg = arg.trim_matches('"').trim_matches('\'');
+                    for g in arg.split(':').filter(|s| !s.is_empty()) {
+                        groups.push((line_no, g.to_string()));
+                    }
+                }
+            }
+            "ecdh-curve" => {
+                if let Some(arg) = rest.first() {
+                    groups.push((line_no, arg.trim_matches('"').trim_matches('\'').to_string()));
+                }
+            }
+            "tls-version-min" => {
+                if let Some(arg) = rest.first()
+                    && let Some(v) = super::webconf::version_code(arg.trim_matches('"').trim_matches('\''))
+                {
+                    min_ver = Some((line_no, v));
+                }
+            }
+            "tls-crypt" | "tls-crypt-v2" => has_tls_crypt = true,
+            "cert" => {
+                if let Some(arg) = rest.first() {
+                    cert_path = Some((line_no, dir.join(arg.trim_matches('"').trim_matches('\''))));
+                }
+            }
+            _ => {}
+        }
+    }
+    wipe(&mut text.into_bytes());
+    for (n, g) in &groups {
+        let lloc = format!("{loc}:{n}");
+        let alg = c.policy.recognize("tls-group", super::webconf::group_code(g).unwrap_or(g));
+        c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+            row: "openvpn".into(),
+            axis: Axis::Kex,
+            offered: vec![],
+            selected: Some(alg),
+            outcome: Outcome::Configured,
+        });
+    }
+    if has_tls_crypt && groups.is_empty() {
+        let alg = c.policy.recognize("vpn-kex", "openvpn-tls-crypt");
+        c.ev.observe(c.target, &fctx, &loc, Role::VpnKex, Facts::Offer {
+            row: "openvpn".into(),
+            axis: Axis::Kex,
+            offered: vec![],
+            selected: Some(alg),
+            outcome: Outcome::Configured,
+        });
+    }
+    if let Some((n, min)) = min_ver {
+        let lloc = format!("{loc}:{n}");
+        for v in min..=772 {
+            let alg = c.policy.recognize("tls-version", &v.to_string());
+            c.ev.observe(c.target, &fctx, &lloc, Role::TlsVersion, Facts::Offer {
+                row: "openvpn".into(),
+                axis: Axis::Version,
+                offered: vec![],
+                selected: Some(alg),
+                outcome: Outcome::Configured,
+            });
+        }
+    }
+    if let Some((n, cp)) = cert_path
+        && let Ok(mut b) = fs::read(&cp)
+    {
+        let lloc = format!("{loc}:{n}");
+        certificates(c, &fctx, &lloc, &b, Role::TlsLeaf, Binding::Configured, None);
+        wipe(&mut b);
+    }
+}
+
+/// Classify a strongSwan IKEv2/ESP proposal token into classical DH or ML-KEM KE.
+fn strongswan_proposal_kex(proposal: &str) -> Option<&'static str> {
+    let mut classical: Option<&'static str> = None;
+    let mut mlkem: Option<&'static str> = None;
+    for raw in proposal.trim().trim_end_matches('!').split('-') {
+        let tok = raw.trim().to_ascii_lowercase();
+        let stripped = tok
+            .strip_prefix("ke1_")
+            .or_else(|| tok.strip_prefix("ke2_"))
+            .or_else(|| tok.strip_prefix("ke3_"))
+            .unwrap_or(&tok);
+        match stripped {
+            "mlkem1024" => mlkem = Some("mlkem1024"),
+            "mlkem768" => mlkem = Some("mlkem768"),
+            "mlkem512" => mlkem = Some("mlkem512"),
+            "x25519" | "curve25519" => classical = Some("x25519"),
+            "x448" | "curve448" => classical = Some("x448"),
+            "ecp256" => classical = Some("ecp256"),
+            "ecp384" => classical = Some("ecp384"),
+            "ecp521" => classical = Some("ecp521"),
+            "modp2048" | "modp3072" | "modp4096" | "modp6144" | "modp8192" => classical = Some("modp"),
+            "modp768" | "modp1024" | "modp1536" => classical = Some("modp-legacy"),
+            _ => {}
+        }
+    }
+    match (mlkem, classical) {
+        (Some("mlkem768"), Some("x25519")) => Some("ike-mlkem768-x25519"),
+        (Some("mlkem1024"), Some("ecp384")) => Some("ike-mlkem1024-ecp384"),
+        (Some("mlkem768"), Some("ecp256")) => Some("ike-mlkem768-ecp256"),
+        (Some("mlkem1024"), _) => Some("ike-mlkem1024"),
+        (Some("mlkem768"), _) => Some("ike-mlkem768"),
+        (Some("mlkem512"), _) => Some("ike-mlkem512"),
+        (None, Some("x25519")) => Some("ike-x25519"),
+        (None, Some("x448")) => Some("ike-x448"),
+        (None, Some("ecp256")) => Some("ike-ecp256"),
+        (None, Some("ecp384")) => Some("ike-ecp384"),
+        (None, Some("ecp521")) => Some("ike-ecp521"),
+        (None, Some("modp")) => Some("ike-modp"),
+        (None, Some("modp-legacy")) => Some("ike-modp-legacy"),
+        _ => None,
+    }
+}
+
+/// strongSwan configuration (`swanctl.conf` / `ipsec.conf`): parses IKE/ESP
+/// `proposals` (including RFC 9370 `ke1_mlkem768` / `ke1_mlkem1024` hybrids)
+/// and legacy IKEv1 settings.
+fn strongswan(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let fctx = context("strongswan", &[&loc]);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, false, io_reason(&e));
+            return;
+        }
+    };
+    c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'');
+        match key.as_str() {
+            "proposals" | "ike" | "esp" => {
+                let lloc = format!("{loc}:{line_no}");
+                let pctx = context("strongswan-proposal", &[&lloc]);
+                for prop in val.split(',') {
+                    if let Some(id) = strongswan_proposal_kex(prop) {
+                        let alg = c.policy.recognize("vpn-kex", id);
+                        c.ev.observe(c.target, &pctx, &lloc, Role::VpnKex, Facts::Offer {
+                            row: "strongswan".into(),
+                            axis: Axis::Kex,
+                            offered: vec![],
+                            selected: Some(alg),
+                            outcome: Outcome::Configured,
+                        });
+                    }
+                }
+            }
+            "version" if val == "1" => {
+                let lloc = format!("{loc}:{line_no}");
+                let alg = c.policy.recognize("vpn-kex", "ikev1");
+                c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+                    row: "strongswan".into(),
+                    axis: Axis::Kex,
+                    offered: vec![],
+                    selected: Some(alg),
+                    outcome: Outcome::Configured,
+                });
+            }
+            "keyexchange" if val.eq_ignore_ascii_case("ikev1") => {
+                let lloc = format!("{loc}:{line_no}");
+                let alg = c.policy.recognize("vpn-kex", "ikev1");
+                c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+                    row: "strongswan".into(),
+                    axis: Axis::Kex,
+                    offered: vec![],
+                    selected: Some(alg),
+                    outcome: Outcome::Configured,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Git configuration (`~/.gitconfig` / `~/.config/git/config`): checks
+/// `[gpg] format = ssh` + `[user] signingkey` and records the configured
+/// signing key without decrypting private keys.
+fn git_config(c: &mut Ctx, path: &Path) {
+    let loc = path.to_string_lossy().into_owned();
+    let fctx = context("git-config", &[&loc]);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, false, io_reason(&e));
+            return;
+        }
+    };
+    c.ev.cover(c.target, &fctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    let mut section = String::new();
+    let mut format: Option<String> = None;
+    let mut signing_key: Option<(usize, String)> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        match (section.as_str(), key.as_str()) {
+            ("gpg", "format") => format = Some(val.to_ascii_lowercase()),
+            ("user", "signingkey") if !val.is_empty() => signing_key = Some((line_no, val)),
+            _ => {}
+        }
+    }
+    let Some((line_no, sk)) = signing_key else { return };
+    if format.as_deref() != Some("ssh") {
+        return;
+    }
+    let lloc = format!("{loc}:{line_no}");
+    if let Some(inline) = sk.strip_prefix("key::") {
+        if let Some(k) = key_fields(c.policy, inline) {
+            key_obs(c, &fctx, &lloc, Role::GitSigningKey, k, Binding::Configured, Some(fctx.clone()));
+        }
+        return;
+    }
+    // Derive home dir from ~/.gitconfig or ~/.config/git/config for `~/` expansion.
+    let home = if path.file_name().is_some_and(|n| n == ".gitconfig") {
+        path.parent()
+    } else {
+        path.parent().and_then(Path::parent).and_then(Path::parent)
+    };
+    let key_path = if let Some(rest) = sk.strip_prefix("~/") {
+        home.map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(&sk))
+    } else {
+        PathBuf::from(&sk)
+    };
+    // Prefer the matching `.pub` file so private keys are never touched when avoidable.
+    let pub_candidate = if key_path.extension().is_some_and(|e| e == "pub") {
+        key_path.clone()
+    } else {
+        PathBuf::from(format!("{}.pub", key_path.display()))
+    };
+    let parsed = read_bounded(&pub_candidate)
+        .ok()
+        .and_then(|t| content_lines(&t).next().and_then(|(_, l)| key_fields(c.policy, l)))
+        .or_else(|| {
+            let t = read_bounded(&key_path).ok()?;
+            let res = if t.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+                openssh_outer_public(c.policy, &t)
+            } else {
+                content_lines(&t).next().and_then(|(_, l)| key_fields(c.policy, l))
+            };
+            wipe(&mut t.into_bytes());
+            res
+        });
+    if let Some(k) = parsed {
+        key_obs(c, &fctx, &lloc, Role::GitSigningKey, k, Binding::Configured, Some(fctx.clone()));
+    }
+}
+
+/// Extract the outer unencrypted public key from an OpenSSH private key block.
+fn openssh_outer_public(policy: &Policy, text: &str) -> Option<KeyInfo> {
+    let b64: String = text
+        .lines()
+        .skip_while(|l| !l.contains("BEGIN OPENSSH PRIVATE KEY"))
+        .skip(1)
+        .take_while(|l| !l.contains("END OPENSSH PRIVATE KEY"))
+        .map(str::trim)
+        .collect();
+    let mut raw = B64.decode(b64).ok()?;
+    let mut cur = raw.as_slice();
+    let res = (|| -> Option<KeyInfo> {
+        cur = cur.strip_prefix(b"openssh-key-v1\0")?;
+        let _cipher = read_string(&mut cur)?;
+        let _kdf = read_string(&mut cur)?;
+        let _kdfopts = read_string(&mut cur)?;
+        let n = u32::from_be_bytes(cur.get(..4)?.try_into().ok()?);
+        cur = &cur[4..];
+        if n == 0 {
+            return None;
+        }
+        let blob = read_string(&mut cur)?;
+        key_blob(policy, None, blob)
+    })();
+    wipe(&mut raw);
+    res
+}
+
+fn looks_like_openpgp(bytes: &[u8]) -> bool {
+    let Some(&b0) = bytes.first() else { return false };
+    if (b0 & 0x80) == 0 {
+        return false;
+    }
+    let tag = if (b0 & 0x40) != 0 { b0 & 0x3f } else { (b0 >> 2) & 0x0f };
+    matches!(tag, 5 | 6 | 7 | 14)
+}
+
+/// Decode ASCII-armored OpenPGP public/private key blocks and inspect their
+/// public-key headers only.
+fn openpgp_armored(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
+    let mut any = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if !t.starts_with("-----BEGIN PGP ") || !t.ends_with(" KEY BLOCK-----") {
+            continue;
+        }
+        // Skip armor headers until the blank separator line.
+        for h in lines.by_ref() {
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+        let mut b64 = String::new();
+        for body in lines.by_ref() {
+            let bt = body.trim();
+            if bt.starts_with("-----END PGP ") {
+                break;
+            }
+            if bt.starts_with('=') {
+                continue; // CRC24 checksum line
+            }
+            b64.push_str(bt);
+        }
+        if let Ok(mut raw) = B64.decode(&b64) {
+            any |= openpgp_packets(c, ctx, loc, &raw);
+            wipe(&mut raw);
+        }
+    }
+    any
+}
+
+/// Parse GnuPG `pubring.kbx` keybox blobs (type 2 = OpenPGP).
+fn openpgp_kbx(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    let mut any = false;
+    while off + 5 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        if len < 5 || off + len > bytes.len() {
+            break;
+        }
+        let blob = &bytes[off..off + len];
+        // Type 2 = OpenPGP blob; bytes 8..12 = data offset, 12..16 = data length.
+        if blob[4] == 2 && blob.len() >= 16 {
+            let data_off = u32::from_be_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+            let data_len = u32::from_be_bytes([blob[12], blob[13], blob[14], blob[15]]) as usize;
+            if data_off >= 16 && data_off.saturating_add(data_len) <= blob.len() {
+                any |= openpgp_packets(c, ctx, loc, &blob[data_off..data_off + data_len]);
+            }
+        }
+        off += len;
+    }
+    any
+}
+
+fn pgp_curve_name(alg: u8, oid: &[u8]) -> Option<&'static str> {
+    match (alg, oid) {
+        (18, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]) => Some("ecdh-p256"),
+        (18, [0x2B, 0x81, 0x04, 0x00, 0x22]) => Some("ecdh-p384"),
+        (18, [0x2B, 0x81, 0x04, 0x00, 0x23]) => Some("ecdh-p521"),
+        (18, [0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01]) => Some("x25519"),
+        (18, [0x2B, 0x65, 0x6E]) => Some("x448"),
+        (19, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]) => Some("ecdsa-p256"),
+        (19, [0x2B, 0x81, 0x04, 0x00, 0x22]) => Some("ecdsa-p384"),
+        (19, [0x2B, 0x81, 0x04, 0x00, 0x23]) => Some("ecdsa-p521"),
+        (19, [0x2B, 0x81, 0x04, 0x00, 0x0A]) => Some("ecdsa-secp256k1"),
+        (22, [0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01]) => Some("ed25519"),
+        (22, [0x2B, 0x65, 0x70]) => Some("ed448"),
+        _ => None,
+    }
+}
+
+/// Parse OpenPGP public/secret key packet headers (RFC 4880, RFC 9580, RFC 9980).
+/// Only the public-key prefix is read; secret key material is never parsed.
+fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    let mut any = false;
+    let mut idx = 0usize;
+    while off < bytes.len() {
+        let b0 = bytes[off];
+        if (b0 & 0x80) == 0 {
+            break;
+        }
+        let (tag, body_off, body_len) = if (b0 & 0x40) != 0 {
+            // New-format packet header
+            let tag = b0 & 0x3f;
+            let Some(&l0) = bytes.get(off + 1) else { break };
+            if l0 < 192 {
+                (tag, off + 2, l0 as usize)
+            } else if l0 < 224 {
+                let Some(&l1) = bytes.get(off + 2) else { break };
+                let len = (((l0 as usize) - 192) << 8) + (l1 as usize) + 192;
+                (tag, off + 3, len)
+            } else if l0 == 255 {
+                let Some(slice) = bytes.get(off + 2..off + 6) else { break };
+                let len = u32::from_be_bytes(slice.try_into().unwrap()) as usize;
+                (tag, off + 6, len)
+            } else {
+                break; // partial body length not used for key packets
+            }
+        } else {
+            // Old-format packet header
+            let tag = (b0 >> 2) & 0x0f;
+            let lt = b0 & 0x03;
+            match lt {
+                0 => {
+                    let Some(&l) = bytes.get(off + 1) else { break };
+                    (tag, off + 2, l as usize)
+                }
+                1 => {
+                    let Some(s) = bytes.get(off + 1..off + 3) else { break };
+                    (tag, off + 3, u16::from_be_bytes(s.try_into().unwrap()) as usize)
+                }
+                2 => {
+                    let Some(s) = bytes.get(off + 1..off + 5) else { break };
+                    (tag, off + 5, u32::from_be_bytes(s.try_into().unwrap()) as usize)
+                }
+                _ => (tag, off + 1, bytes.len() - (off + 1)),
+            }
+        };
+        if body_off + body_len > bytes.len() {
+            break;
+        }
+        let body = &bytes[body_off..body_off + body_len];
+        off = body_off + body_len;
+        if !matches!(tag, 5 | 6 | 7 | 14) {
+            continue;
+        }
+        let Some(&ver) = body.first() else { continue };
+        let (alg, mat) = match ver {
+            4 if body.len() >= 6 => (body[5], &body[6..]),
+            6 if body.len() >= 10 => (body[5], &body[10..]),
+            _ => continue,
+        };
+        let (name, bits) = match alg {
+            1..=3 => {
+                let b = mat.get(..2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32);
+                (Some("rsa"), b)
+            }
+            16 => (Some("elgamal"), None),
+            17 => (Some("dsa"), None),
+            18 | 19 | 22 => {
+                let oid = mat.first().and_then(|&n| mat.get(1..1 + n as usize));
+                (oid.and_then(|o| pgp_curve_name(alg, o)), None)
+            }
+            25 => (Some("x25519"), None),
+            26 => (Some("x448"), None),
+            27 => (Some("ed25519"), None),
+            28 => (Some("ed448"), None),
+            30 => (Some("mldsa65-ed25519"), None),
+            31 => (Some("mldsa87-ed448"), None),
+            32 => (Some("slh-dsa-128s"), None),
+            33 => (Some("slh-dsa-128f"), None),
+            34 => (Some("slh-dsa-256s"), None),
+            35 => (Some("mlkem768-x25519"), None),
+            36 => (Some("mlkem1024-x448"), None),
+            _ => (None, None),
+        };
+        let alg_id = match name {
+            Some(n) => c.policy.recognize("pgp-key", n),
+            None => c.policy.recognize("pgp-key", &alg.to_string()),
+        };
+        idx += 1;
+        // Hash only the public header prefix (first <= 64 bytes) so secret
+        // material in tag 5/7 packets never contributes to the digest.
+        let prefix_len = body.len().min(64);
+        let fingerprint = sha256_hex(&body[..prefix_len]);
+        let binding = if matches!(tag, 5 | 7) { Binding::Accepted } else { Binding::Unbound };
+        let lloc = format!("{loc}#{idx}");
+        let k = KeyInfo { algorithm: alg_id, bits, fingerprint };
+        key_obs(c, ctx, &lloc, Role::OpenPgpKey, k, binding, None);
+        any = true;
+    }
+    any
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +1508,81 @@ mod tests {
         assert_eq!(a.findings.len(), 1, "{:#?}", a.findings);
         assert_eq!(a.findings[0].reason, "ACCEPTANCE_UNKNOWN");
         assert_eq!(a.findings[0].evidence.len(), 2);
+    }
+
+    #[test]
+    fn openvpn_strongswan_git_signing_tailscale_peers_and_openpgp() {
+        let p = Policy::embedded();
+        let d = tmpdir("expanded");
+
+        // OpenVPN: weak ecdh-curve fails; tls-groups with P-384 fallback or tls-crypt passes.
+        let ovpn_bad = d.join("bad.ovpn");
+        fs::write(&ovpn_bad, "proto udp\necdh-curve prime256v1\ntls-version-min 1.2\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { openvpn: vec![ovpn_bad], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "KEX_P256" && f.role == Role::VpnKex));
+        assert!(a.findings.iter().any(|f| f.rule == "TLS_LEGACY_VERSION"));
+
+        let ovpn_ok = d.join("ok.ovpn");
+        fs::write(&ovpn_ok, "proto udp\ntls-crypt ta.key\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { openvpn: vec![ovpn_ok], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "KEX_OPENVPN_TLS_CRYPT" && f.verdict == crate::Verdict::Stopgap));
+
+        // strongSwan: hybrid RFC 9370 passes; classical ecp256 fails.
+        let ss = d.join("swanctl.conf");
+        fs::write(&ss, "connections {\n  gw {\n    proposals = aes256gcm16-prfsha384-x25519-ke1_mlkem768\n  }\n}\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { strongswan: vec![ss], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "KEX_X25519MLKEM768" && f.verdict == crate::Verdict::Pass));
+
+        let ss_bad = d.join("ipsec.conf");
+        fs::write(&ss_bad, "conn legacy\n  keyexchange=ikev1\n  ike=aes256-sha256-ecp256\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { strongswan: vec![ss_bad], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "KEX_FFDH_LEGACY"));
+        assert!(a.findings.iter().any(|f| f.rule == "KEX_P256"));
+
+        // Git SSH signing key.
+        let gitcfg = d.join(".gitconfig");
+        fs::write(&gitcfg, format!("[gpg]\n  format = ssh\n[user]\n  signingkey = key::{}\n", ED25519.trim())).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { git_configs: vec![gitcfg], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.role == Role::GitSigningKey && f.rule == "AUTH_ED25519" && f.verdict == crate::Verdict::Fail));
+
+        // Tailscale 1.106.4 with 2 classical peers triggers PQ_SILENT_FALLBACK + report issue.
+        let mut ev = Evidence::default();
+        let spec = LocalSpec {
+            tailscale: true,
+            tailscale_version: Some(vec![1, 106, 4]),
+            tailscale_classical_peers: Some(2),
+            ..Default::default()
+        };
+        collect("t", &spec, p, &mut ev);
+        let snap = Snapshot::seal("s".into(), "p".into(), vec![], ev);
+        let a = evaluate(&snap, p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.rule == "PQ_SILENT_FALLBACK"));
+        let r = crate::report::report(&snap, &a);
+        assert!(r.issues.iter().any(|i| i.title.contains("2 active peers")));
+
+        // OpenPGP v6 packets (RFC 9980 alg 30 ML-DSA-65+Ed25519 and alg 27 Ed25519).
+        let pgp_dir = d.join("pgp");
+        fs::create_dir_all(&pgp_dir).unwrap();
+        let mut pkt = vec![];
+        // Tag 5 (Secret-Key), new format 0xC5, len 14, v6, time(4), alg=27 (Ed25519), keylen(4)=4, material(4)
+        pkt.extend([0xC5, 14, 6, 0, 0, 0, 1, 27, 0, 0, 0, 4, 1, 2, 3, 4]);
+        // Tag 5 (Secret-Key), new format 0xC5, len 14, v6, time(4), alg=30 (ML-DSA-65+Ed25519), keylen(4)=4, material(4)
+        pkt.extend([0xC5, 14, 6, 0, 0, 0, 2, 30, 0, 0, 0, 4, 5, 6, 7, 8]);
+        fs::write(pgp_dir.join("keys.pgp"), &pkt).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { roots: vec![pgp_dir], ..Default::default() }, p, &mut ev);
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        assert!(a.findings.iter().any(|f| f.role == Role::OpenPgpKey && f.rule == "AUTH_ED25519" && f.verdict == crate::Verdict::Fail));
+        assert!(a.findings.iter().any(|f| f.role == Role::OpenPgpKey && f.rule == "AUTH_COMPOSITE_MLDSA" && f.verdict == crate::Verdict::Pass));
     }
 }

@@ -95,6 +95,8 @@ fn template_for(f: &Finding) -> &'static str {
         Role::SshClientKey
         | Role::SshClientKex
         | Role::FileEncryptionKey
+        | Role::GitSigningKey
+        | Role::OpenPgpKey
         | Role::VpnKex
         | Role::Software => "evidence-gathering.v1",
     }

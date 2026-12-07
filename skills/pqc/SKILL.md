@@ -15,7 +15,7 @@ description: Use when auditing or migrating machines, SSH servers/clients, TLS e
 
 | Profile | Key Exchange (Priority 1) | Auth / Keys / Certs (Priority 2) |
 |---|---|---|
-| `IMMEDIATE_HYBRID` *(default)* | Hybrid ML-KEM required (`X25519MLKEM768`, `SecP384r1MLKEM1024`, SSH `mlkem768x25519-sha256`; `sntrup761x25519` transitional only when ML-KEM unavailable) | ML-DSA preferred (`ssh-mldsa44-ed25519`, `ML-DSA-44/65/87`). **`ECDSA P-384`/`P-521` and `RSA >= 3072` are permitted `STOPGAP` (`P2_MEDIUM`, passes gate)**. `RSA-2048` is `LEGACY_EXCEPTION` (fails gate). |
+| `IMMEDIATE_HYBRID` *(default)* | Hybrid ML-KEM required (`X25519MLKEM768`, `SecP384r1MLKEM1024`, SSH `mlkem768x25519-sha256`; TLS `P-384` fallback alongside ML-KEM passes as `STOPGAP`; `sntrup761x25519` transitional only when ML-KEM unavailable) | ML-DSA preferred (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`, `ML-DSA-44/65/87`, RFC 10073 composite ML-DSA). **`ECDSA P-384`/`P-521` and `RSA >= 3072` are permitted `STOPGAP` (`P2_MEDIUM`, passes gate)**. `RSA-2048` is `LEGACY_EXCEPTION` (fails gate). |
 | `CNSA_2_0_STRICT` | `ML-KEM-1024` only (hybrids are `TRANSITIONAL` and fail gate without waiver) | `ML-DSA-87` only |
 | `STOPGAP_NO_256_ECC` | Prohibits all 256-bit ECC (including `X25519MLKEM768`), DSA, FFDH; `SecP384r1MLKEM1024` passes, `P-384`/`P-521` permitted as `STOPGAP` | `ECDSA P-384`/`P-521` or `RSA >= 3072` only (`STOPGAP`) |
 
@@ -69,7 +69,7 @@ On errors, `data` is `null` and `error` is `{"code":"...","retryable":false,"fie
 ## Schemas
 
 ### Inventory (`--inventory FILE`)
-Strict validation (`deny_unknown_fields`): `v` must be `1`; `id` matches `[a-z0-9][a-z0-9-]{0,62}`; paths must be absolute with no `..`; hosts must be exact lowercase DNS names or IPs (no wildcards/CIDRs); `active` targets require `endpoint` with non-empty `allowed_ips`, `local` targets require `local`. Optional `local` fields also include `ssh_g` (captured `ssh -G` output), `wireguard` (list of `.conf` paths), `tailscale` (boolean), `tailscale_version` (array of version integers such as `[1, 106, 3]`), and `web` (`[{"server": "nginx"|"caddy"|"haproxy"|"apache", "config": "/abs/path"}]`).
+Strict validation (`deny_unknown_fields`): `v` must be `1`; `id` matches `[a-z0-9][a-z0-9-]{0,62}`; paths must be absolute with no `..`; hosts must be exact lowercase DNS names or IPs (no wildcards/CIDRs); `active` targets require `endpoint` with non-empty `allowed_ips`, `local` targets require `local`. Optional `local` fields also include `ssh_g` (captured `ssh -G` output), `wireguard` (`.conf` paths), `openvpn` (`.conf`/`.ovpn` paths), `strongswan` (`swanctl.conf`/`ipsec.conf` paths), `git_configs` (`~/.gitconfig` paths), `tailscale` (boolean), `tailscale_version` (e.g. `[1, 106, 4]`), `tailscale_classical_peers` (integer count of active peers on `wg-v1`), and `web` (`[{"server": "nginx"|"caddy"|"haproxy"|"apache"|"envoy"|"postgres"|"redis", "config": "/abs/path"}]`).
 
 ```json
 {
