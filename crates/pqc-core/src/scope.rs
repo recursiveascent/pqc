@@ -4,7 +4,7 @@
 use crate::{H, hash};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Component, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -31,6 +31,8 @@ pub struct Target {
 pub enum Mode {
     Local,
     Active,
+    /// Evidence collected elsewhere and imported; never scanned from here.
+    Imported,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,6 +116,15 @@ pub struct Endpoint {
 pub enum Transport {
     Tls,
     Ssh,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Tls => "tls",
+            Transport::Ssh => "ssh",
+        }
+    }
 }
 
 /// Probe limits frozen into every plan.
@@ -210,12 +221,17 @@ impl Inventory {
             if t.modes.is_empty() {
                 return Err(err("NO_MODES", t.id.clone()));
             }
+            let imported = t.modes.contains(&Mode::Imported);
+            if imported && t.modes.len() != 1 {
+                return Err(err("MODE_SPEC_MISMATCH", format!("{}: imported mode cannot be combined with another", t.id)));
+            }
             let wants_local = t.modes.contains(&Mode::Local);
             let wants_active = t.modes.contains(&Mode::Active);
             if wants_local != t.local.is_some() {
                 return Err(err("MODE_SPEC_MISMATCH", format!("{}: local mode requires a local spec and vice versa", t.id)));
             }
-            if wants_active != t.endpoint.is_some() {
+            // An imported target may record the listener it describes.
+            if !imported && wants_active != t.endpoint.is_some() {
                 return Err(err("MODE_SPEC_MISMATCH", format!("{}: active mode requires an endpoint and vice versa", t.id)));
             }
             if let Some(l) = &t.local {
@@ -260,7 +276,92 @@ impl Inventory {
     }
 }
 
-/// Select targets and modes for one acquisition.
+/// Target ID for what is read on a host itself.
+pub fn local_target_id(host_id: &str) -> String {
+    host_id.to_string()
+}
+
+/// Target ID for a listener a host probes on itself.
+pub fn listener_target_id(host_id: &str, transport: Transport, ip: IpAddr, port: u16) -> String {
+    let t = transport.as_str();
+    let tag = &hash("pqc/listener-target/v1", &(host_id, t, ip.to_string(), port))[..6];
+    format!("{host_id}--{t}-{port}-{tag}")
+}
+
+/// Target ID for a host's endpoint probed from another machine.
+pub fn probe_target_id(
+    host_id: &str,
+    transport: Transport,
+    host: &str,
+    port: u16,
+    sni: Option<&str>,
+) -> String {
+    let t = transport.as_str();
+    let tag = &hash("pqc/probe-target/v1", &(host_id, t, host, port, sni))[..6];
+    format!("{host_id}--probe-{t}-{port}-{tag}")
+}
+
+/// A host's endpoint to probe, named by the operator.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeEndpoint {
+    pub transport: Transport,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+}
+
+/// Parse `ssh://HOST[:PORT]` or `tls://HOST[:PORT][?sni=NAME]`. The input may
+/// hold credentials, so errors never repeat it.
+pub fn parse_endpoint_uri(raw: &str) -> Result<ProbeEndpoint, ScopeError> {
+    let bad = |detail: &str| err("INVALID_ENDPOINT", detail);
+    let (transport, default_port, rest) = if let Some(rest) = raw.strip_prefix("ssh://") {
+        (Transport::Ssh, 22, rest)
+    } else if let Some(rest) = raw.strip_prefix("tls://") {
+        (Transport::Tls, 443, rest)
+    } else {
+        return Err(bad("endpoint must be ssh://HOST[:PORT] or tls://HOST[:PORT][?sni=NAME]"));
+    };
+    let (authority, sni) = match rest.split_once('?') {
+        None => (rest, None),
+        Some((authority, query)) => {
+            let sni = query
+                .strip_prefix("sni=")
+                .filter(|_| transport == Transport::Tls)
+                .ok_or_else(|| bad("the only endpoint option is ?sni=NAME, on tls://"))?
+                .to_ascii_lowercase();
+            if sni.parse::<IpAddr>().is_ok() || !valid_dns_name(&sni) {
+                return Err(bad("sni is not a valid host name"));
+            }
+            (authority, Some(sni))
+        }
+    };
+    let bad_host = || bad("not a valid host name or IP address; write IPv6 addresses as [ADDRESS]");
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (ip, port) = v6.split_once(']').ok_or_else(bad_host)?;
+        let ip: Ipv6Addr = ip.parse().map_err(|_| bad_host())?;
+        (ip.to_string(), port)
+    } else {
+        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let host = host.to_ascii_lowercase();
+        if !valid_dns_name(&host) {
+            return Err(bad_host());
+        }
+        (host, port)
+    };
+    let port = match port.strip_prefix(':') {
+        None if port.is_empty() => default_port,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+            p.parse().ok().filter(|p| *p != 0).ok_or_else(|| bad("invalid port"))?
+        }
+        _ => return Err(bad("invalid port")),
+    };
+    Ok(ProbeEndpoint { transport, host, port, sni })
+}
+
+/// Select targets and modes for one acquisition. Imported targets are never
+/// selected.
 pub fn plan(
     inv: &Inventory,
     only: Option<&str>,

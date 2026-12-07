@@ -40,6 +40,77 @@ pub fn sha256_hex(bytes: &[u8]) -> H {
     hex(&Sha256::digest(bytes))
 }
 
+/// Exactly 64 lowercase hex digits.
+pub fn valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 1-32 lowercase letters, digits and single interior hyphens. Excluding `--`
+/// keeps host IDs disjoint from listener and probe target IDs; excluding
+/// `this-machine` keeps them disjoint from pre-hostname snapshots.
+pub fn valid_host_id(s: &str) -> bool {
+    if s.is_empty() || s.len() > 32 || s == "this-machine" || s.starts_with("this-machine-") {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => prev_dash = false,
+            b'-' if !prev_dash => prev_dash = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Host ID for an OS hostname: its first label, reduced to `valid_host_id` form.
+pub fn normalize_hostname(raw: &str) -> String {
+    let short = raw.trim().split('.').next().unwrap_or("");
+    let mut out = String::with_capacity(32);
+    let mut prev_dash = true;
+    for ch in short.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if !valid_host_id(&out) {
+        "local-host".to_string()
+    } else {
+        out
+    }
+}
+
+/// This machine's host ID.
+pub fn capture_hostname() -> String {
+    let raw = std::process::Command::new("hostname")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    normalize_hostname(&raw)
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Profile {
     #[serde(rename = "IMMEDIATE_HYBRID")]

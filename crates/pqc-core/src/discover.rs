@@ -4,14 +4,17 @@
 //! is the authorization to probe it; nothing else on the network is
 //! contacted.
 
-use crate::scope::{Endpoint, LocalSpec, Mode, Target, Transport, valid_dns_name};
+use crate::evidence::HostFacts;
+use crate::scope::{Endpoint, LocalSpec, Mode, Target, Transport, listener_target_id, local_target_id, valid_dns_name};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub const LOCAL_ID: &str = "this-machine";
+/// The local target's ID in snapshots saved before machines were identified
+/// by hostname. Never assigned to a new target.
+pub const LEGACY_LOCAL_ID: &str = "this-machine";
 
 const SSHD: &[&str] = &[
     "/usr/sbin/sshd",
@@ -445,10 +448,59 @@ fn endpoint_target(id: String, owner: &str, transport: Transport, host: &str, po
     }
 }
 
+/// Whether `id` was assigned to the local machine or one of its listeners
+/// before machines were identified by hostname.
+pub fn is_legacy_local(id: &str) -> bool {
+    id.strip_prefix(LEGACY_LOCAL_ID).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Whether `t` is a listener on the machine that was scanned, rather than a
+/// host reached over the network. A hostname-based ID counts only if it is
+/// the one discovery would assign to that address.
+pub fn is_own_listener(t: &Target) -> bool {
+    let Some(e) = &t.endpoint else { return false };
+    is_legacy_local(&t.id)
+        || t.id.split_once("--").zip(e.host.parse().ok()).is_some_and(|((host_id, _), ip)| {
+            crate::valid_host_id(host_id) && t.id == listener_target_id(host_id, e.transport, ip, e.port)
+        })
+}
+
+/// `host_override` if it is a valid host ID, otherwise the OS hostname.
+fn resolve_host_id(host_override: Option<&str>) -> String {
+    host_override.filter(|h| crate::valid_host_id(h)).map_or_else(crate::capture_hostname, str::to_string)
+}
+
+/// Targets for the SSH and TLS listeners found on this machine.
+fn listener_targets(host_id: &str, owner: &str, found: impl IntoIterator<Item = (SocketAddr, Transport)>) -> Vec<Target> {
+    let mut targets = vec![];
+    // IPv4 and IPv6 wildcards on one port are one service, reached once.
+    let mut loopback = vec![];
+    for (addr, transport) in found {
+        let (ip, port) = (addr.ip(), addr.port());
+        if ip.is_loopback() {
+            if loopback.contains(&(transport, port)) {
+                continue;
+            }
+            loopback.push((transport, port));
+        }
+        let id = listener_target_id(host_id, transport, ip, port);
+        targets.push(endpoint_target(id, owner, transport, &ip.to_string(), port, vec![ip]));
+    }
+    targets
+}
+
 /// Inventory for the machine pqc runs on.
 pub fn this_machine(state: &Path) -> Discovery {
+    this_machine_as(state, None).1
+}
+
+/// Facts about and inventory for the machine pqc runs on, identified by
+/// `host_override` if that is a valid host ID and otherwise by its hostname.
+pub fn this_machine_as(state: &Path, host_override: Option<&str>) -> (HostFacts, Discovery) {
     let mut d = Discovery::default();
     let root = is_root();
+    let host_id = resolve_host_id(host_override);
+    let facts = HostFacts::local(host_id.clone(), root);
     let user = env("USER").unwrap_or_else(|| "operator".into());
     let accounts = accounts(root);
     let mut roots: Vec<PathBuf> = vec![];
@@ -531,7 +583,7 @@ pub fn this_machine(state: &Path) -> Discovery {
 
     let trust_stores: Vec<PathBuf> = TRUST_STORES.iter().map(PathBuf::from).filter(|p| p.is_file()).take(1).collect();
     d.targets.push(Target {
-        id: LOCAL_ID.into(),
+        id: local_target_id(&host_id),
         owner: user.clone(),
         modes: vec![Mode::Local],
         local: Some(LocalSpec {
@@ -574,26 +626,12 @@ pub fn this_machine(state: &Path) -> Discovery {
         let handles: Vec<_> = candidates.iter().map(|a| s.spawn(move || classify(*a))).collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
-    let mut listening = false;
-    for (addr, transport) in candidates.into_iter().zip(kinds) {
-        let Some(transport) = transport else { continue };
-        let kind = if transport == Transport::Ssh { "ssh" } else { "tls" };
-        listening |= transport == Transport::Ssh;
-        let ip = addr.ip();
-        let id = if ip.is_loopback() {
-            format!("{LOCAL_ID}-{kind}-{}", addr.port())
-        } else {
-            target_id(&format!("{LOCAL_ID}-{kind}-{ip}"), addr.port())
-        };
-        // IPv4 and IPv6 wildcards on one port are one service, reached once.
-        if !d.targets.iter().any(|t| t.id == id) {
-            d.targets.push(endpoint_target(id, &user, transport, &ip.to_string(), addr.port(), vec![ip]));
-        }
-    }
-    if !listening {
+    if !kinds.contains(&Some(Transport::Ssh)) {
         d.notes.push("No SSH server is listening on this machine.".into());
     }
-    d
+    let found = candidates.into_iter().zip(kinds).filter_map(|(addr, kind)| Some((addr, kind?)));
+    d.targets.extend(listener_targets(&host_id, &user, found));
+    (facts, d)
 }
 
 /// Split `host`, `host:port`, `[v6]:port`, `https://host/...`, `ssh://user@host`.
@@ -774,6 +812,66 @@ mod tests {
         assert_eq!(listener_addr("127.0.0.1:3306", false, false), None);
         assert_eq!(listener_addr("fe80::1%lo0.631", true, true), None);
         assert!(!glob_match("*.conf", "README"));
+    }
+
+    #[test]
+    fn local_targets_are_named_after_the_host() {
+        let dir = std::env::temp_dir().join(format!("pqc-discover-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (facts, d) = this_machine_as(&dir, Some("test-host"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(facts.hostname, "test-host");
+        assert_eq!(d.targets[0].id, "test-host");
+        assert!(d.targets[0].local.is_some());
+        assert!(d.targets[1..].iter().all(|t| t.id.starts_with("test-host--") && is_own_listener(t)));
+        crate::scope::Inventory { v: 1, targets: d.targets }.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_host_override_falls_back_to_the_os_hostname() {
+        assert_eq!(resolve_host_id(Some("web1")), "web1");
+        let os = crate::capture_hostname();
+        assert!(crate::valid_host_id(&os));
+        for bad in [None, Some(""), Some("Web1"), Some("a--b"), Some(LEGACY_LOCAL_ID)] {
+            assert_eq!(resolve_host_id(bad), os);
+        }
+    }
+
+    #[test]
+    fn listeners_get_disjoint_ids_and_dual_stack_wildcards_merge() {
+        let found = |s: &str, t| (s.parse::<SocketAddr>().unwrap(), t);
+        let ts = listener_targets(
+            "web1",
+            "ops",
+            [
+                found("127.0.0.1:22", Transport::Ssh),
+                found("10.0.0.5:443", Transport::Tls),
+                found("10.0.0.6:443", Transport::Tls),
+                found("[::1]:22", Transport::Ssh),
+                found("[::1]:443", Transport::Tls),
+            ],
+        );
+        let at: Vec<String> = ts.iter().map(|t| t.endpoint.as_ref().unwrap()).map(|e| format!("{} {}", e.host, e.port)).collect();
+        assert_eq!(at, ["127.0.0.1 22", "10.0.0.5 443", "10.0.0.6 443", "::1 443"]);
+        assert_eq!(ts[0].id, listener_target_id("web1", Transport::Ssh, "127.0.0.1".parse().unwrap(), 22));
+        assert!(ts.iter().all(is_own_listener));
+        crate::scope::Inventory { v: 1, targets: ts }.validate().unwrap();
+    }
+
+    #[test]
+    fn only_this_machines_listeners_are_own() {
+        let at = |id: &str, host: &str| endpoint_target(id.into(), "o", Transport::Ssh, host, 22, vec!["10.0.0.5".parse().unwrap()]);
+        let id = listener_target_id("web1", Transport::Ssh, "10.0.0.5".parse().unwrap(), 22);
+        assert!(is_own_listener(&at(&id, "10.0.0.5")));
+        // The ID must match the address it names.
+        assert!(!is_own_listener(&at(&id, "10.0.0.6")));
+        assert!(!is_own_listener(&at(&id, "example.org")));
+        assert!(!is_own_listener(&at("web1--ssh-22-000000", "10.0.0.5")));
+        let probe = crate::scope::probe_target_id("web1", Transport::Ssh, "10.0.0.5", 22, None);
+        assert!(!is_own_listener(&at(&probe, "10.0.0.5")));
+        assert!(!is_own_listener(&at(&target_id("10.0.0.5", 22), "10.0.0.5")));
+        // Snapshots and inventories saved before hostnames identified machines.
+        assert!(is_own_listener(&at("this-machine-ssh-22", "127.0.0.1")));
     }
 
     #[test]

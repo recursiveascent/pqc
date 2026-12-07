@@ -131,7 +131,7 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
                 Transport::Tls => "TLS (about 30 handshakes, one per second)",
             };
             progress(&format!("Probing {what} on {}", if ep.host == ip.to_string() { addr.to_string() } else { format!("{} ({addr})", ep.host) }));
-            let pacer = if t.id.starts_with(crate::discover::LOCAL_ID) { &mut own } else { &mut pacer };
+            let pacer = if crate::discover::is_own_listener(t) { &mut own } else { &mut pacer };
             match ep.transport {
                 Transport::Ssh => ssh::probe(&t.id, addr, policy, pacer, &mut ev),
                 Transport::Tls => tls::probe(&t.id, addr, sni, policy, pacer, &mut ev),

@@ -479,8 +479,11 @@ fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
 fn target_labels(snapshot: &Snapshot) -> Vec<String> {
     let mut labels = vec![];
     for t in &snapshot.targets {
-        let lbl = if t.id == discover::LOCAL_ID || t.id.starts_with(&format!("{}-", discover::LOCAL_ID)) {
+        let lbl = if discover::is_legacy_local(&t.id) {
             "this machine".to_string()
+        } else if discover::is_own_listener(t) {
+            // `<host>--<transport>-<port>-<tag>`: the host it belongs to.
+            t.id.split("--").next().unwrap_or(&t.id).to_string()
         } else if let Some(ep) = &t.endpoint {
             ep.host.clone()
         } else {
@@ -1315,6 +1318,26 @@ mod tests {
         write_html_file(&ok.to_string_lossy(), &db, "<html></html>").unwrap();
         assert_eq!(fs::read_to_string(&ok).unwrap(), "<html></html>");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_labels_name_each_machine_once() {
+        let labels = |local: &str, listener: &str| {
+            let inv = Inventory::parse(
+                format!(
+                    r#"{{"v":1,"targets":[{{"id":"{local}","owner":"o","modes":["local"],"local":{{"roots":["/x"]}}}},
+                    {{"id":"{listener}","owner":"o","modes":["active"],"endpoint":{{"transport":"ssh","host":"127.0.0.1","port":22,"allowed_ips":["127.0.0.1"]}}}},
+                    {{"id":"edge","owner":"o","modes":["active"],"endpoint":{{"transport":"tls","host":"example.org","port":443,"allowed_ips":["192.0.2.1"]}}}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            target_labels(&Snapshot::seal(inv.hash(), "p".into(), inv.targets, Evidence::default()))
+        };
+        let listener = scope::listener_target_id("web1", scope::Transport::Ssh, "127.0.0.1".parse().unwrap(), 22);
+        assert_eq!(labels("web1", &listener), ["web1", "example.org"]);
+        // Snapshots saved before hostnames identified machines.
+        assert_eq!(labels("this-machine", "this-machine-ssh-22"), ["this machine", "example.org"]);
     }
 
     #[test]

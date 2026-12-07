@@ -3,7 +3,7 @@
 //! Text here contains only local paths, operator-named hosts, and catalog
 //! algorithm names; no remote-supplied strings are stored anywhere.
 
-use crate::discover::LOCAL_ID;
+use crate::discover::is_own_listener;
 use crate::evidence::{Binding, Facts, Reason, Role, Snapshot};
 pub use crate::html::{HtmlOptions, SinceLast, render_html};
 use crate::policy::{Assessment, Finding, Gate, blocks};
@@ -298,10 +298,10 @@ fn tilde(path: &str) -> String {
 }
 
 fn host_label(snapshot: &Snapshot, target: &str, with_port: bool) -> String {
-    let ep = snapshot.targets.iter().find(|t| t.id == target).and_then(|t| t.endpoint.as_ref());
-    match ep {
+    let t = snapshot.targets.iter().find(|t| t.id == target);
+    match t.and_then(|t| t.endpoint.as_ref()) {
         None => "this machine".into(),
-        Some(e) if target.starts_with(LOCAL_ID) => {
+        Some(e) if t.is_some_and(is_own_listener) => {
             let loopback = e.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
             match (with_port, loopback) {
                 (true, true) => format!("this machine (port {})", e.port),
@@ -1572,6 +1572,20 @@ mod tests {
         assert_eq!(kex.details[0], "Accepts: curve25519-sha256 (critical)");
         assert!(kex.fix.iter().any(|l| l.contains("KexAlgorithms mlkem768x25519-sha256")));
         assert_eq!(r.ok, 1);
+    }
+
+    #[test]
+    fn hostname_listeners_are_still_this_machine() {
+        use crate::scope::{Transport, listener_target_id};
+        for (ip, label) in [("127.0.0.1", "this machine (port 22)"), ("10.0.0.5", "this machine (10.0.0.5:22)")] {
+            let id = listener_target_id("web1", Transport::Ssh, ip.parse().unwrap(), 22);
+            let inv = Inventory::parse(
+                format!(r#"{{"v":1,"targets":[{{"id":"{id}","owner":"o","modes":["active"],"endpoint":{{"transport":"ssh","host":"{ip}","port":22,"allowed_ips":["{ip}"]}}}}]}}"#).as_bytes(),
+            )
+            .unwrap();
+            let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets, Evidence::default());
+            assert_eq!(host_label(&snap, &id, true), label);
+        }
     }
 
     #[test]

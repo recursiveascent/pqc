@@ -438,6 +438,7 @@ fn write_target_row(o: &mut String, t: &Target) {
         .map(|m| match m {
             Mode::Local => "local",
             Mode::Active => "active",
+            Mode::Imported => "imported",
         })
         .collect::<Vec<_>>()
         .join(", ");
