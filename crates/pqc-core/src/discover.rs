@@ -4,14 +4,18 @@
 //! is the authorization to probe it; nothing else on the network is
 //! contacted.
 
-use crate::scope::{Endpoint, LocalSpec, Mode, Target, Transport, valid_dns_name};
+use crate::collect::local::{SSH_G_SETTINGS, SSHD_T_SETTINGS};
+use crate::evidence::HostFacts;
+use crate::scope::{Endpoint, LocalSpec, Mode, Target, Transport, listener_target_id, local_target_id, valid_dns_name};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub const LOCAL_ID: &str = "this-machine";
+/// The local target's ID in snapshots saved before machines were identified
+/// by hostname. Never assigned to a new target.
+pub const LEGACY_LOCAL_ID: &str = "this-machine";
 
 const SSHD: &[&str] = &[
     "/usr/sbin/sshd",
@@ -93,26 +97,12 @@ fn accounts(root: bool) -> Vec<Account> {
     out
 }
 
-/// Write a capture under a fresh private file name. `create_new` never
-/// follows a symlink and never truncates an existing file, so a planted
-/// `ssh-G.txt` cannot redirect the write and concurrent runs cannot collide.
-fn write_private_capture(state: &Path, prefix: &str, text: &str) -> Option<PathBuf> {
-    for n in 0..100 {
-        let path = state.join(format!("{prefix}-{}-{n}.txt", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut f) => return f.write_all(text.as_bytes()).ok().map(|()| path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
+/// The lines of `sshd -T` or `ssh -G` output that name one of `keys`. The
+/// rest can hold secrets (`setenv`, `proxycommand`), and captures are stored
+/// and printed as part of the inventory.
+fn keep_settings(text: &str, keys: &[&str]) -> String {
+    let kept = text.lines().filter(|l| l.split_once(' ').is_some_and(|(k, _)| keys.contains(&k)));
+    kept.flat_map(|l| [l, "\n"]).collect()
 }
 
 /// Whether `candidate` resolves inside `home`. Naming a path by its position
@@ -127,12 +117,10 @@ fn within_home(home: &Path, candidate: &Path) -> bool {
 
 /// Capture the SSH client's effective configuration. The host name is
 /// never resolved or contacted.
-fn effective_ssh(state: &Path) -> Option<PathBuf> {
+fn effective_ssh() -> Option<String> {
     let text = run("ssh", &["-G", "pqc-client-check.invalid"])?;
-    if !text.lines().any(|l| l.starts_with("kexalgorithms ")) {
-        return None;
-    }
-    write_private_capture(state, "ssh-G", &text)
+    let kept = keep_settings(&text, SSH_G_SETTINGS);
+    (!kept.is_empty()).then_some(kept)
 }
 
 fn parse_tailscale_version(raw: &str) -> Option<Vec<u32>> {
@@ -241,15 +229,14 @@ fn strongswan_configs() -> Vec<PathBuf> {
 
 /// Run `sshd -T` to capture the server's effective configuration. Only
 /// succeeds with enough privilege to load the host keys.
-fn effective_sshd(state: &Path) -> Option<(PathBuf, String)> {
+fn effective_sshd() -> Option<String> {
     let bin = SSHD.iter().find(|p| Path::new(p).exists())?;
     let out = Command::new(bin).arg("-T").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     if !out.status.success() || !text.lines().any(|l| l.starts_with("kexalgorithms ")) {
         return None;
     }
-    let path = write_private_capture(state, "sshd-T", &text)?;
-    Some((path, text))
+    Some(keep_settings(&text, SSHD_T_SETTINGS))
 }
 
 fn glob_match(pattern: &str, name: &str) -> bool {
@@ -445,10 +432,61 @@ fn endpoint_target(id: String, owner: &str, transport: Transport, host: &str, po
     }
 }
 
+/// Whether `id` was assigned to the local machine or one of its listeners
+/// before machines were identified by hostname.
+pub fn is_legacy_local(id: &str) -> bool {
+    id.strip_prefix(LEGACY_LOCAL_ID).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Whether `t` is a listener on the machine that was scanned, rather than a
+/// host reached over the network. A hostname-based ID counts only if it is
+/// the one discovery would assign to that address.
+pub fn is_own_listener(t: &Target) -> bool {
+    let Some(e) = &t.endpoint else { return false };
+    // Listeners have addresses: `this-machine.example.org` is a host's name.
+    let Ok(ip) = e.host.parse::<IpAddr>() else { return false };
+    is_legacy_local(&t.id)
+        || t.id.split_once("--").is_some_and(|(host_id, _)| {
+            crate::valid_host_id(host_id) && t.id == listener_target_id(host_id, e.transport, ip, e.port)
+        })
+}
+
+/// `host_override` if it is a valid host ID, otherwise the OS hostname.
+fn resolve_host_id(host_override: Option<&str>) -> String {
+    host_override.filter(|h| crate::valid_host_id(h)).map_or_else(crate::capture_hostname, str::to_string)
+}
+
+/// Targets for the SSH and TLS listeners found on this machine.
+fn listener_targets(host_id: &str, owner: &str, found: impl IntoIterator<Item = (SocketAddr, Transport)>) -> Vec<Target> {
+    let mut targets = vec![];
+    // IPv4 and IPv6 wildcards on one port are one service, reached once.
+    let mut loopback = vec![];
+    for (addr, transport) in found {
+        let (ip, port) = (addr.ip(), addr.port());
+        if ip.is_loopback() {
+            if loopback.contains(&(transport, port)) {
+                continue;
+            }
+            loopback.push((transport, port));
+        }
+        let id = listener_target_id(host_id, transport, ip, port);
+        targets.push(endpoint_target(id, owner, transport, &ip.to_string(), port, vec![ip]));
+    }
+    targets
+}
+
 /// Inventory for the machine pqc runs on.
-pub fn this_machine(state: &Path) -> Discovery {
+pub fn this_machine() -> Discovery {
+    this_machine_as(None).1
+}
+
+/// Facts about and inventory for the machine pqc runs on, identified by
+/// `host_override` if that is a valid host ID and otherwise by its hostname.
+pub fn this_machine_as(host_override: Option<&str>) -> (HostFacts, Discovery) {
     let mut d = Discovery::default();
     let root = is_root();
+    let host_id = resolve_host_id(host_override);
+    let facts = HostFacts::local(host_id.clone(), root);
     let user = env("USER").unwrap_or_else(|| "operator".into());
     let accounts = accounts(root);
     let mut roots: Vec<PathBuf> = vec![];
@@ -497,10 +535,10 @@ pub fn this_machine(state: &Path) -> Discovery {
         roots.push("/etc/ssh".into());
     }
 
-    let effective = effective_sshd(state);
+    let effective = effective_sshd();
     let sshd_installed = SSHD.iter().any(|p| Path::new(p).exists());
     let ak_patterns = match &effective {
-        Some((_, text)) => text.lines().find_map(|l| l.strip_prefix("authorizedkeysfile ").map(str::to_string)),
+        Some(text) => text.lines().find_map(|l| l.strip_prefix("authorizedkeysfile ").map(str::to_string)),
         None => {
             let mut found = None;
             config_authorized_keys(Path::new("/etc/ssh/sshd_config"), 0, &mut found);
@@ -516,7 +554,7 @@ pub fn this_machine(state: &Path) -> Discovery {
     authorized_keys.sort();
     authorized_keys.dedup();
 
-    let ssh_g = effective_ssh(state);
+    let ssh_g = effective_ssh();
     let (tailscale, tailscale_version, tailscale_classical_peers) = tailscale_status();
     let wireguard = wireguard_configs();
     let openvpn = openvpn_configs();
@@ -531,15 +569,17 @@ pub fn this_machine(state: &Path) -> Discovery {
 
     let trust_stores: Vec<PathBuf> = TRUST_STORES.iter().map(PathBuf::from).filter(|p| p.is_file()).take(1).collect();
     d.targets.push(Target {
-        id: LOCAL_ID.into(),
+        id: local_target_id(&host_id),
         owner: user.clone(),
         modes: vec![Mode::Local],
         local: Some(LocalSpec {
             roots,
             trust_stores,
-            sshd_t: effective.as_ref().map(|(p, _)| p.clone()),
+            sshd_t: None,
             authorized_keys,
-            ssh_g,
+            ssh_g: None,
+            sshd_t_inline: effective.clone(),
+            ssh_g_inline: ssh_g,
             wireguard,
             openvpn,
             strongswan,
@@ -557,7 +597,7 @@ pub fn this_machine(state: &Path) -> Discovery {
 
     let mut ssh_ports: Vec<u16> = effective
         .as_ref()
-        .map(|(_, t)| t.lines().filter_map(|l| l.strip_prefix("port ")?.trim().parse().ok()).collect())
+        .map(|t| t.lines().filter_map(|l| l.strip_prefix("port ")?.trim().parse().ok()).collect())
         .unwrap_or_default();
     if ssh_ports.is_empty() {
         ssh_ports.push(22);
@@ -574,26 +614,12 @@ pub fn this_machine(state: &Path) -> Discovery {
         let handles: Vec<_> = candidates.iter().map(|a| s.spawn(move || classify(*a))).collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
-    let mut listening = false;
-    for (addr, transport) in candidates.into_iter().zip(kinds) {
-        let Some(transport) = transport else { continue };
-        let kind = if transport == Transport::Ssh { "ssh" } else { "tls" };
-        listening |= transport == Transport::Ssh;
-        let ip = addr.ip();
-        let id = if ip.is_loopback() {
-            format!("{LOCAL_ID}-{kind}-{}", addr.port())
-        } else {
-            target_id(&format!("{LOCAL_ID}-{kind}-{ip}"), addr.port())
-        };
-        // IPv4 and IPv6 wildcards on one port are one service, reached once.
-        if !d.targets.iter().any(|t| t.id == id) {
-            d.targets.push(endpoint_target(id, &user, transport, &ip.to_string(), addr.port(), vec![ip]));
-        }
-    }
-    if !listening {
+    if !kinds.contains(&Some(Transport::Ssh)) {
         d.notes.push("No SSH server is listening on this machine.".into());
     }
-    d
+    let found = candidates.into_iter().zip(kinds).filter_map(|(addr, kind)| Some((addr, kind?)));
+    d.targets.extend(listener_targets(&host_id, &user, found));
+    (facts, d)
 }
 
 /// Split `host`, `host:port`, `[v6]:port`, `https://host/...`, `ssh://user@host`.
@@ -730,26 +756,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn captures_are_private_unique_and_never_follow_symlinks() {
-        let dir = std::env::temp_dir().join(format!("pqc-discover-capture-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let victim = dir.join("victim.txt");
-        std::fs::write(&victim, "untouched").unwrap();
-        // Plant symlinks at the names a predictable path would reuse.
-        for n in 0..3 {
-            std::os::unix::fs::symlink(&victim, dir.join(format!("ssh-G-{}-{n}.txt", std::process::id()))).unwrap();
-        }
-        let first = write_private_capture(&dir, "ssh-G", "first").expect("capture written");
-        let second = write_private_capture(&dir, "ssh-G", "second").expect("capture written");
-        assert_ne!(first, second);
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
-        assert!(!std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn captures_keep_only_the_settings_collectors_read() {
+        let text = "host h\nuser ann\nsetenv TOKEN=secret\nproxycommand nc --password secret\nkexalgorithms a,b\nkexalgorithmsx c\n";
+        assert_eq!(keep_settings(text, SSH_G_SETTINGS), "kexalgorithms a,b\n");
+        let text = "port 22\nport 2222\nbanner /etc/secret\nkexalgorithms a\nhostkey /etc/ssh/k\nauthorizedkeysfile .ssh/authorized_keys\n";
+        let kept = keep_settings(text, SSHD_T_SETTINGS);
+        assert_eq!(kept, text.replace("banner /etc/secret\n", ""));
     }
 
     #[test]
@@ -774,6 +787,69 @@ mod tests {
         assert_eq!(listener_addr("127.0.0.1:3306", false, false), None);
         assert_eq!(listener_addr("fe80::1%lo0.631", true, true), None);
         assert!(!glob_match("*.conf", "README"));
+    }
+
+    #[test]
+    fn local_targets_are_named_after_the_host() {
+        let (facts, d) = this_machine_as(Some("test-host"));
+        assert_eq!(facts.hostname, "test-host");
+        assert_eq!(d.targets[0].id, "test-host");
+        let local = d.targets[0].local.as_ref().unwrap();
+        // Captured configuration stays in memory.
+        assert_eq!((&local.sshd_t, &local.ssh_g), (&None, &None));
+        assert!(d.targets[1..].iter().all(|t| t.id.starts_with("test-host--") && is_own_listener(t)));
+        crate::scope::Inventory { v: 1, targets: d.targets }.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_host_override_falls_back_to_the_os_hostname() {
+        assert_eq!(resolve_host_id(Some("web1")), "web1");
+        let os = crate::capture_hostname();
+        assert!(crate::valid_host_id(&os));
+        for bad in [None, Some(""), Some("Web1"), Some("a--b"), Some(LEGACY_LOCAL_ID)] {
+            assert_eq!(resolve_host_id(bad), os);
+        }
+    }
+
+    #[test]
+    fn listeners_get_disjoint_ids_and_dual_stack_wildcards_merge() {
+        let found = |s: &str, t| (s.parse::<SocketAddr>().unwrap(), t);
+        let ts = listener_targets(
+            "web1",
+            "ops",
+            [
+                found("127.0.0.1:22", Transport::Ssh),
+                found("10.0.0.5:443", Transport::Tls),
+                found("10.0.0.6:443", Transport::Tls),
+                found("[::1]:22", Transport::Ssh),
+                found("[::1]:443", Transport::Tls),
+            ],
+        );
+        let at: Vec<String> = ts.iter().map(|t| t.endpoint.as_ref().unwrap()).map(|e| format!("{} {}", e.host, e.port)).collect();
+        assert_eq!(at, ["127.0.0.1 22", "10.0.0.5 443", "10.0.0.6 443", "::1 443"]);
+        assert_eq!(ts[0].id, listener_target_id("web1", Transport::Ssh, "127.0.0.1".parse().unwrap(), 22));
+        assert!(ts.iter().all(is_own_listener));
+        crate::scope::Inventory { v: 1, targets: ts }.validate().unwrap();
+    }
+
+    #[test]
+    fn only_this_machines_listeners_are_own() {
+        let at = |id: &str, host: &str| endpoint_target(id.into(), "o", Transport::Ssh, host, 22, vec!["10.0.0.5".parse().unwrap()]);
+        let id = listener_target_id("web1", Transport::Ssh, "10.0.0.5".parse().unwrap(), 22);
+        assert!(is_own_listener(&at(&id, "10.0.0.5")));
+        // The ID must match the address it names.
+        assert!(!is_own_listener(&at(&id, "10.0.0.6")));
+        assert!(!is_own_listener(&at(&id, "example.org")));
+        assert!(!is_own_listener(&at("web1--ssh-22-000000", "10.0.0.5")));
+        let probe = crate::scope::probe_target_id("web1", Transport::Ssh, "10.0.0.5", 22, None);
+        assert!(!is_own_listener(&at(&probe, "10.0.0.5")));
+        assert!(!is_own_listener(&at(&target_id("10.0.0.5", 22), "10.0.0.5")));
+        // Snapshots and inventories saved before hostnames identified machines.
+        assert!(is_own_listener(&at("this-machine-ssh-22", "127.0.0.1")));
+        // A host that is only named so.
+        let named = target_id("this-machine.example.org", 22);
+        assert!(is_legacy_local(&named), "{named}");
+        assert!(!is_own_listener(&at(&named, "this-machine.example.org")));
     }
 
     #[test]

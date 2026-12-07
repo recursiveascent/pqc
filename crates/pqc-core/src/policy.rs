@@ -72,7 +72,77 @@ impl Policy {
     }
 }
 
-fn refine(class: &str, bits: Option<u32>) -> &str {
+/// Whether `alg` is an identifier this build's collectors could record for
+/// `role`: in an offer on `axis`, or as a key when `axis` is `None`. Anything
+/// else in evidence from another machine may be attacker-chosen text.
+pub fn valid_algorithm_id(policy: &Policy, role: Role, axis: Option<Axis>, alg: &str) -> bool {
+    let code = |s: &str| (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(class) = policy.class(alg) {
+        return legal_class(role, axis, class);
+    }
+    if let Some((ns, tail)) = alg.strip_prefix("UNKNOWN:").and_then(|rest| rest.split_once(':')) {
+        let digest = tail.len() == 16 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        // Caddy key types have a namespace but no cataloged members.
+        let known = ns == "caddy-key-type"
+            || policy.aliases.keys().any(|k| k.split_once(':').is_some_and(|(alias_ns, _)| alias_ns == ns));
+        return known && (code(tail) || digest);
+    }
+    alg.strip_prefix("tls-sig:").is_some_and(code)
+}
+
+/// Whether a policy class can describe an offer on `axis`, or a key when
+/// `axis` is `None`, observed in `role`.
+fn legal_class(role: Role, axis: Option<Axis>, class: &str) -> bool {
+    let (kex, auth, tls) = (class.starts_with("KEX_"), class.starts_with("AUTH_"), class.starts_with("TLS_"));
+    match (axis, role) {
+        // An accepted TLS probe records its version and its group, each with
+        // everything the probe offered.
+        (Some(Axis::Kex), Role::SshKex | Role::SshClientKex | Role::TlsKex | Role::VpnKex | Role::ManagedVpnKex) => {
+            kex || class == "IGNORE" || tls && role == Role::TlsKex
+        }
+        // A refused TLS probe is recorded under TlsKex whichever axis it tested.
+        (Some(Axis::Version), Role::TlsVersion | Role::TlsKex) => kex || tls,
+        (Some(Axis::SignatureAlgorithm), Role::SshHostKey | Role::SshUserAuth | Role::TlsKex) => auth,
+        (Some(_), _) => false,
+        // age identities and OpenPGP encryption subkeys agree on keys.
+        (None, Role::FileEncryptionKey) => kex,
+        (None, Role::OpenPgpKey) => kex || auth,
+        (
+            None,
+            Role::SshUserAuth
+            | Role::SshKnownHost
+            | Role::SshHostCa
+            | Role::SshHostKey
+            | Role::SshClientKey
+            | Role::SshUserCa
+            | Role::TlsLeaf
+            | Role::TlsChain
+            | Role::X509Anchor
+            | Role::X509Cert
+            | Role::GitSigningKey,
+        ) => auth,
+        (
+            None,
+            Role::SshKex
+            | Role::SshClientKex
+            | Role::TlsKex
+            | Role::TlsVersion
+            | Role::VpnKex
+            | Role::ManagedVpnKex
+            | Role::Software,
+        ) => false,
+    }
+}
+
+/// Whether a locator is safe to store and display: 1-1024 bytes without
+/// control or bidirectional formatting characters.
+pub fn validate_locator(loc: &str) -> bool {
+    let bidi = |c| matches!(c, '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    !loc.is_empty() && loc.len() <= 1024 && !loc.chars().any(|c| c.is_control() || bidi(c))
+}
+
+/// The rule for a key of a class, which for RSA depends on its size.
+pub(crate) fn refine(class: &str, bits: Option<u32>) -> &str {
     if class != "AUTH_RSA" {
         return class;
     }
@@ -166,7 +236,10 @@ impl Builder<'_> {
         unbound: bool,
         evidence: &[H],
     ) {
-        let r = &self.policy.rules[rule];
+        let Some(r) = self.policy.rules.get(rule) else {
+            self.unrecognized(o, true);
+            return;
+        };
         let (sev, verdict) = r.profiles[&self.profile];
         // Material acceptable even when in use needs no acceptance evidence.
         let (severity, conditional, verdict, reason) = if unbound && !matches!(verdict, Verdict::Pass | Verdict::Stopgap) {
@@ -209,6 +282,11 @@ impl Builder<'_> {
         f.evidence.extend(evidence.iter().cloned());
     }
 
+    /// Whether `rule` is critical under the profile being evaluated.
+    fn critical(&self, rule: &str) -> bool {
+        self.policy.rules.get(rule).is_some_and(|r| r.profiles[&self.profile].0 == Some(Tier::P0))
+    }
+
     fn unrecognized(&mut self, o: &Observation, required: bool) {
         let mut c = Coverage {
             id: String::new(),
@@ -240,7 +318,10 @@ fn client_kex(b: &mut Builder, o: &Observation, order: &[String]) {
         if class == "IGNORE" {
             continue;
         }
-        let pq = b.policy.rules[class].pq;
+        let Some(pq) = b.policy.rules.get(class).map(|r| r.pq) else {
+            b.unrecognized(o, true);
+            continue;
+        };
         let rule = if pq_seen && !pq { "SSH_CLIENT_CLASSICAL_FALLBACK" } else { class };
         b.add(o, &o.context, rule, Some(alg), alg, false, std::slice::from_ref(&o.id));
         pq_seen |= pq;
@@ -273,7 +354,8 @@ pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Asses
                 if *binding == Binding::Revoked {
                     continue;
                 }
-                let Some(class) = policy.class(algorithm) else {
+                // `IGNORE` marks negotiation signals, which are never keys.
+                let Some(class) = policy.class(algorithm).filter(|c| *c != "IGNORE") else {
                     b.unrecognized(o, binding.is_accepted());
                     continue;
                 };
@@ -282,7 +364,7 @@ pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Asses
                 if binding.is_accepted() {
                     let set_ctx = set.as_deref().unwrap_or(&o.context);
                     b.add(o, set_ctx, rule, Some(algorithm), fingerprint, false, &ev);
-                    if set.is_some() && policy.rules[rule].profiles[&profile].0 == Some(Tier::P0) {
+                    if set.is_some() && b.critical(rule) {
                         b.add(o, set_ctx, "WEAK_TRUST_SET", None, set_ctx, false, &ev);
                     }
                 } else if !bound.contains(&(o.target.as_str(), fingerprint.as_str())) {
@@ -310,12 +392,13 @@ pub fn evaluate(snapshot: &Snapshot, policy: &Policy, profile: Profile) -> Asses
                     continue;
                 }
                 match axis {
-                    Axis::Kex => kex.entry((&o.target, &o.context)).or_default().push((o, class)),
+                    Axis::Kex if policy.rules.contains_key(class) => kex.entry((&o.target, &o.context)).or_default().push((o, class)),
+                    Axis::Kex => b.unrecognized(o, true),
                     Axis::Version => b.add(o, &o.context, class, Some(alg), alg, false, std::slice::from_ref(&o.id)),
                     Axis::SignatureAlgorithm => {
                         let rule = refine(class, None);
                         b.add(o, &o.context, rule, Some(alg), alg, false, std::slice::from_ref(&o.id));
-                        if policy.rules[rule].profiles[&profile].0 == Some(Tier::P0) {
+                        if b.critical(rule) {
                             b.add(o, &o.context, "WEAK_TRUST_SET", None, &o.context, false, std::slice::from_ref(&o.id));
                         }
                     }
@@ -520,22 +603,41 @@ pub struct DiffEntry {
     pub after: Option<Finding>,
 }
 
+/// The targets and contexts an assessment's evidence covers completely.
+struct Covered<'a>(BTreeSet<(&'a str, &'a str)>);
+
+impl<'a> Covered<'a> {
+    fn by(a: &'a Assessment) -> Covered<'a> {
+        // Any unfinished check, required or not (a corrupt `.pub` file parses
+        // as optional), leaves open what is there.
+        let gaps: BTreeSet<(&str, &str)> =
+            a.coverage.iter().filter(|c| !c.complete).map(|c| (c.target.as_str(), c.context.as_str())).collect();
+        let covered = a
+            .coverage
+            .iter()
+            .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead | Check::Scope))
+            .map(|c| (c.target.as_str(), c.context.as_str()))
+            .filter(|k| !gaps.contains(k));
+        Covered(covered.collect())
+    }
+
+    /// Whether the finding would have been seen wherever it was before.
+    fn all_of(&self, f: &Finding) -> bool {
+        std::iter::once(&f.context).chain(&f.contexts).all(|c| self.0.contains(&(f.target.as_str(), c.as_str())))
+    }
+}
+
+/// Whether `a` rests on a complete reading of every context of `f`, a finding
+/// of an earlier assessment, so that `f` being absent means it is gone.
+pub fn covers(a: &Assessment, f: &Finding) -> bool {
+    Covered::by(a).all_of(f)
+}
+
 /// Compare two assessments made under the same policy and profile. A
 /// finding is `resolved` only when the later snapshot has complete coverage
 /// of its (every) context; otherwise it is `unobserved`.
 pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
-    // A finding is resolved only where the later scan read the same source
-    // completely; any unfinished check there, required or not (a corrupt
-    // `.pub` file parses as optional), leaves the question unanswered.
-    let gaps: BTreeSet<(&str, &str)> =
-        to.coverage.iter().filter(|c| !c.complete).map(|c| (c.target.as_str(), c.context.as_str())).collect();
-    let covered: BTreeSet<(&str, &str)> = to
-        .coverage
-        .iter()
-        .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead | Check::Scope))
-        .map(|c| (c.target.as_str(), c.context.as_str()))
-        .filter(|k| !gaps.contains(k))
-        .collect();
+    let covered = Covered::by(to);
     let before: BTreeMap<&str, &Finding> = from.findings.iter().map(|f| (f.key.as_str(), f)).collect();
     let after: BTreeMap<&str, &Finding> = to.findings.iter().map(|f| (f.key.as_str(), f)).collect();
     let keys: BTreeSet<&str> = before.keys().chain(after.keys()).copied().collect();
@@ -545,12 +647,7 @@ pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
             let (b, a) = (before.get(k).copied(), after.get(k).copied());
             let change = match (b, a) {
                 (None, Some(_)) => Change::Introduced,
-                (Some(b), None)
-                    if covered.contains(&(b.target.as_str(), b.context.as_str()))
-                        && b.contexts.iter().all(|c| covered.contains(&(b.target.as_str(), c.as_str()))) =>
-                {
-                    Change::Resolved
-                }
+                (Some(b), None) if covered.all_of(b) => Change::Resolved,
                 (Some(_), None) => Change::Unobserved,
                 (Some(b), Some(a)) if badness(a) < badness(b) => Change::Worsened,
                 (Some(b), Some(a)) if badness(a) > badness(b) => Change::Improved,

@@ -60,8 +60,10 @@
             install -Dm644 README.md LICENSE -t $out/share/doc/pqc
           ''
           + lib.optionalString isDarwin ''
-            install_name_tool -change ${lib.getLib pkgs.libiconv}/lib/libiconv.2.dylib \
-              /usr/lib/libiconv.2.dylib $out/bin/pqc
+            for bin in $out/bin/*; do
+              install_name_tool -change ${lib.getLib pkgs.libiconv}/lib/libiconv.2.dylib \
+                /usr/lib/libiconv.2.dylib "$bin"
+            done
           '';
 
           # Fail the build if a binary meant for release archives depends on /nix/store.

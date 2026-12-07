@@ -6,8 +6,8 @@
 //! credential is ever sent.
 
 use super::local::key_blob;
-use super::{Pacer, Timed, read_string};
-use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
+use super::{PerIpPacer, Timed, read_string};
+use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, SoftwareProduct, SoftwareProvenance, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
 use aws_lc_rs::{agreement, kem, rand, signature};
@@ -50,7 +50,7 @@ impl ProbeError {
     }
 }
 
-pub(crate) fn probe(target: &str, addr: SocketAddr, policy: &Policy, pacer: &mut Pacer, ev: &mut Evidence) {
+pub(crate) fn probe(target: &str, addr: SocketAddr, policy: &Policy, pacer: &PerIpPacer, ev: &mut Evidence) {
     probe_within(target, addr, policy, pacer, ev, Duration::from_millis(LIMITS.handshake_timeout_ms));
 }
 
@@ -60,13 +60,13 @@ pub(crate) fn probe_within(
     target: &str,
     addr: SocketAddr,
     policy: &Policy,
-    pacer: &mut Pacer,
+    pacer: &PerIpPacer,
     ev: &mut Evidence,
     limit: Duration,
 ) {
     let loc = addr.to_string();
     let ctx = context("ssh-endpoint", &[&loc]);
-    pacer.wait();
+    pacer.wait_for(addr.ip());
     let kex = match connect(addr, limit) {
         Ok(s) => s,
         Err(e) => {
@@ -90,7 +90,7 @@ pub(crate) fn probe_within(
         let session = match first.take() {
             Some(s) => Ok(s),
             None => {
-                pacer.wait();
+                pacer.wait_for(addr.ip());
                 connect(addr, limit)
             }
         };
@@ -129,16 +129,12 @@ pub(crate) fn record(target: &str, ctx: &crate::H, loc: &str, k: &KexInit, polic
     for a in &k.host_key {
         ev.observe(target, ctx, loc, Role::SshHostKey, offer(Axis::SignatureAlgorithm, policy.recognize("ssh-sig", a)));
     }
-    let software = |product: &str, version: Vec<u32>| Facts::Software {
-        product: product.into(),
-        version,
-        provenance: "SELF_REPORTED".into(),
-    };
+    let software = |product, version| Facts::software(product, version, SoftwareProvenance::SelfReported);
     if let Some(v) = &k.openssh {
-        ev.observe(target, ctx, loc, Role::Software, software("OPENSSH", v.clone()));
+        ev.observe(target, ctx, loc, Role::Software, software(SoftwareProduct::Openssh, v.clone()));
     }
     if let Some(d) = k.debian {
-        ev.observe(target, ctx, loc, Role::Software, software("DEBIAN", vec![d]));
+        ev.observe(target, ctx, loc, Role::Software, software(SoftwareProduct::Debian, vec![d]));
     }
 }
 
@@ -566,7 +562,7 @@ mod tests {
             let _ = c.write_all(&packet(&p));
         });
         let mut ev = Evidence::default();
-        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(2_000));
+        probe_within("t", addr, Policy::embedded(), &PerIpPacer::unpaced(), &mut ev, Duration::from_millis(2_000));
         assert_eq!(row(&ev, "host key rsa-sha2-512"), (false, Reason::ProtocolError));
     }
 
@@ -586,7 +582,7 @@ mod tests {
         });
         let t = Instant::now();
         let mut ev = Evidence::default();
-        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(2_000));
+        probe_within("t", addr, Policy::embedded(), &PerIpPacer::unpaced(), &mut ev, Duration::from_millis(2_000));
         assert_eq!(row(&ev, "host key ssh-ed25519"), (false, Reason::ProtocolError));
         assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
     }
@@ -603,7 +599,7 @@ mod tests {
         });
         let t = Instant::now();
         let mut ev = Evidence::default();
-        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(300));
+        probe_within("t", addr, Policy::embedded(), &PerIpPacer::unpaced(), &mut ev, Duration::from_millis(300));
         assert_eq!(row(&ev, &addr.to_string()), (false, Reason::Timeout));
         assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
     }

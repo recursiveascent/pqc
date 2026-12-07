@@ -3,10 +3,22 @@ set -euo pipefail
 
 # Build macOS release tarballs locally (arm64 + x86_64), upload them to the
 # GitHub Release created by Linux CI, refresh SHA256SUMS.txt across all four
-# platform archives, and publish the draft release.
+# platform archives, sign it with the offline ML-DSA-87 release key, and publish
+# the draft release.
+#
+# One-time release key setup, before the first signed release:
+#   1. Create the key on offline storage (never in the repository):
+#        cargo run --release --locked --bin pqc-release-sign -- keygen \
+#          --key /Volumes/OFFLINE/pqc-release.key \
+#          --pubkey crates/pqc-core/src/release-key.pub
+#   2. In crates/pqc-core/src/verify_release.rs, set EMBEDDED_RELEASE_PUBLIC_KEY
+#      to include_bytes!("release-key.pub"), and commit both files.
+# Until then this script stops before uploading anything, because no pqc binary
+# could verify the signature.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+LINUX_TARGETS=(aarch64-unknown-linux-musl x86_64-unknown-linux-musl)
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 PUBLISH=1
 DRY_RUN=0
@@ -19,7 +31,7 @@ Usage: scripts/release-macos.sh [options] <tag>
 Build aarch64-apple-darwin and x86_64-apple-darwin release tarballs locally with
 Nix (cargo for x86_64 if Nix cannot build x86_64-darwin), upload them to the
 GitHub Release for <tag>, refresh SHA256SUMS.txt with the CI-built Linux
-archives, and publish the draft release.
+archives, sign it, and publish the draft release.
 
 Options:
   --draft               Upload assets and checksums without publishing the draft
@@ -28,6 +40,8 @@ Options:
   -h, --help            Show this help
 
 Environment:
+  PQC_RELEASE_KEY_FILE       ML-DSA-87 release signing key (PKCS#8 DER) used to
+                             sign SHA256SUMS.txt; required unless --dry-run
   MACOSX_DEPLOYMENT_TARGET   Minimum macOS version for cargo builds (default: 14.0)
 EOF
 }
@@ -64,6 +78,19 @@ if [[ -n "$NOTES_FILE" ]]; then
     exit 1
   fi
   NOTES_FILE="$(cd "$(dirname "$NOTES_FILE")" && pwd)/$(basename "$NOTES_FILE")"
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  KEY_FILE="${PQC_RELEASE_KEY_FILE:-}"
+  if [[ -z "$KEY_FILE" ]]; then
+    echo "error: set PQC_RELEASE_KEY_FILE to the ML-DSA-87 release signing key" >&2
+    exit 1
+  fi
+  if [[ ! -f "$KEY_FILE" ]]; then
+    echo "error: release signing key not found: $KEY_FILE" >&2
+    exit 1
+  fi
+  KEY_FILE="$(cd "$(dirname "$KEY_FILE")" && pwd)/$(basename "$KEY_FILE")"
 fi
 
 cd "$REPO_ROOT"
@@ -128,7 +155,7 @@ for target in "${TARGETS[@]}"; do
     MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
       CARGO_PROFILE_RELEASE_STRIP=none \
       PQC_GIT_SHA="$TAG_SHA" \
-      cargo build --release --locked --target "$target"
+      cargo build --release --locked --bin pqc --target "$target"
     BIN="target/${target}/release/pqc"
   fi
 
@@ -149,22 +176,34 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 echo "==> Downloading Linux release tarballs from ${TAG}"
-gh release download "$TAG" --dir "$DIST" --pattern 'pqc-*-linux-*.tar.gz'
-
-LINUX_COUNT="$(find "$DIST" -maxdepth 1 -name 'pqc-*-linux-*.tar.gz' | wc -l | tr -d ' ')"
-if [[ "$LINUX_COUNT" -lt 2 ]]; then
-  echo "error: expected 2 Linux tarballs on release '$TAG', found $LINUX_COUNT" >&2
-  exit 1
-fi
+for target in "${LINUX_TARGETS[@]}"; do
+  gh release download "$TAG" --dir "$DIST" --pattern "pqc-${TAG}-${target}.tar.gz"
+done
 
 echo "==> Generating SHA256SUMS.txt"
 (cd "$DIST" && LC_ALL=C shasum -a 256 -- *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
-echo "==> Uploading macOS tarballs and SHA256SUMS.txt to ${TAG}"
+echo "==> Signing SHA256SUMS.txt"
+cargo run --release --locked --bin pqc-release-sign -- sign \
+  --key "$KEY_FILE" \
+  --input "${DIST}/SHA256SUMS.txt" \
+  --output "${DIST}/SHA256SUMS.txt.sig"
+
+# Check against the public key embedded in this release, as clients will.
+if ! cargo run --release --locked --bin pqc-release-sign -- verify \
+  --input "${DIST}/SHA256SUMS.txt" \
+  --sig "${DIST}/SHA256SUMS.txt.sig"; then
+  echo "error: PQC_RELEASE_KEY_FILE does not match EMBEDDED_RELEASE_PUBLIC_KEY at $TAG" >&2
+  echo "See the release key setup notes at the top of this script." >&2
+  exit 1
+fi
+
+echo "==> Uploading macOS tarballs, SHA256SUMS.txt, and its signature to ${TAG}"
 gh release upload "$TAG" \
   "${DIST}/pqc-${TAG}-aarch64-apple-darwin.tar.gz" \
   "${DIST}/pqc-${TAG}-x86_64-apple-darwin.tar.gz" \
   "${DIST}/SHA256SUMS.txt" \
+  "${DIST}/SHA256SUMS.txt.sig" \
   --clobber
 
 EDIT_ARGS=()

@@ -103,7 +103,7 @@
       "STOPGAP_NO_256_ECC": []
     },
     "instructions": [
-      "Upgrade Tailscale on this machine to 1.106.3 or newer (`tailscale update`, or via the OS package manager or app store) to enable ML-KEM-768 (Noise IKhfs) WireGuard handshakes.",
+      "Upgrade Tailscale on the target host to 1.106.3 or newer (`tailscale update`, or via the OS package manager or app store) to enable ML-KEM-768 (Noise IKhfs) WireGuard handshakes.",
       "Upgrade all peers in the tailnet to 1.106.3 or newer because connections to older peers silently fall back to classical X25519.",
       "Verify the running version with `tailscale version` and re-run the scoped assessment."
     ],
@@ -116,7 +116,7 @@
       "STOPGAP_NO_256_ECC": []
     },
     "instructions": [
-      "Determine where the material identified by the listed evidence is accepted or used: authorized-keys files, known-hosts files, server configuration, or trust stores.",
+      "Determine where the material identified by the listed evidence is accepted or used on the target host: authorized-keys files, known-hosts files, server configuration, or trust stores.",
       "Add each such location to the authorized inventory for this target.",
       "Re-run the scoped assessment so acceptance can be evaluated."
     ],

@@ -6,7 +6,7 @@
 //! server's first reply.
 
 use super::local::x509_key;
-use super::{Pacer, Timed};
+use super::{PerIpPacer, Timed};
 use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
@@ -509,7 +509,7 @@ fn rows(policy: &Policy) -> Vec<Row> {
     rows
 }
 
-pub(crate) fn probe(target: &str, addr: SocketAddr, sni: &str, policy: &Policy, pacer: &mut Pacer, ev: &mut Evidence) {
+pub(crate) fn probe(target: &str, addr: SocketAddr, sni: &str, policy: &Policy, pacer: &PerIpPacer, ev: &mut Evidence) {
     probe_within(target, addr, sni, policy, pacer, ev, Duration::from_millis(LIMITS.handshake_timeout_ms));
 }
 
@@ -520,7 +520,7 @@ pub(crate) fn probe_within(
     addr: SocketAddr,
     sni: &str,
     policy: &Policy,
-    pacer: &mut Pacer,
+    pacer: &PerIpPacer,
     ev: &mut Evidence,
     limit: Duration,
 ) {
@@ -531,12 +531,12 @@ pub(crate) fn probe_within(
     for row in rows(policy) {
         let row_loc = format!("{loc} {}", row.name);
         let outcome = if let Some(raw) = row.raw {
-            pacer.wait();
+            pacer.wait_for(addr.ip());
             raw_probe(addr, sni, raw, limit)
         } else if row.groups.as_ref().is_some_and(Vec::is_empty) {
             Err((Outcome::ClientUnsupported, Reason::ClientUnsupported))
         } else {
-            pacer.wait();
+            pacer.wait_for(addr.ip());
             handshake(addr, sni, &row, trust.as_ref(), limit)
         };
         match outcome {

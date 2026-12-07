@@ -3,8 +3,8 @@
 //! defaults are left to the live probe. Certificate files are read for their
 //! CERTIFICATE blocks only, and private key files are never opened.
 
-use super::local::{io_reason, wipe, x509_key};
-use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
+use super::local::{LocalMeta, Served, io_reason, wipe, x509_key};
+use crate::evidence::{Axis, Binding, Check, Evidence, Facts, ObservationSource, Outcome, Reason, Role};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
 use crate::{H, sha256_hex};
@@ -29,6 +29,18 @@ impl Server {
             Server::Envoy => "envoy",
             Server::Postgres => "postgres",
             Server::Redis => "redis",
+        }
+    }
+
+    pub(crate) fn source(self) -> ObservationSource {
+        match self {
+            Server::Nginx => ObservationSource::WebNginx,
+            Server::Caddy => ObservationSource::WebCaddy,
+            Server::Haproxy => ObservationSource::WebHaproxy,
+            Server::Apache => ObservationSource::WebApache,
+            Server::Envoy => ObservationSource::WebEnvoy,
+            Server::Postgres => ObservationSource::DbPostgres,
+            Server::Redis => ObservationSource::DbRedis,
         }
     }
 }
@@ -92,33 +104,25 @@ pub(crate) fn discover() -> Vec<(Server, PathBuf)> {
     out
 }
 
-/// Record the TLS settings of one web server's configuration and its includes.
-pub(crate) fn collect(target: &str, server: Server, path: &Path, policy: &Policy, ev: &mut Evidence) {
-    let mut w = Walk { target, server, policy, ev, files: 0 };
-    let Some(text) = w.read(path, true) else { return };
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    match server {
-        Server::Nginx | Server::Caddy => {
-            let Some(nodes) = w.parse(path, &text) else { return };
-            let nodes = w.splice(nodes, dir, 0, &mut BTreeMap::new());
-            if server == Server::Nginx {
-                nginx(&mut w, &nodes, dir);
-            } else {
-                caddy(&mut w, &nodes);
-            }
-        }
-        Server::Haproxy => haproxy(&mut w, path, &text),
-        Server::Apache => {
-            let mut a = Apache { root: dir.to_path_buf(), server: Tls::default(), vhost: None, sites: vec![] };
-            apache(&mut w, &mut a, path, &text, 0);
-            for (file, line, t) in std::mem::take(&mut a.sites) {
-                w.site(&file, line, &t.or(&a.server), None);
-            }
-        }
-        Server::Envoy => envoy(&mut w, path, dir, &text),
-        Server::Postgres => postgres(&mut w, path, dir, &text, 0),
-        Server::Redis => redis(&mut w, path, dir, &text, 0),
-    }
+/// Record the TLS settings of one web server's configuration and its
+/// includes, returning the ports its TLS blocks claim. Envoy's TLS contexts
+/// are not matched to listeners, so it claims none. Contexts go in `meta`.
+pub(crate) fn collect(
+    target: &str,
+    server: Server,
+    path: &Path,
+    policy: &Policy,
+    ev: &mut Evidence,
+    meta: &mut LocalMeta,
+) -> Vec<Served> {
+    let mut w = Walk { target, server, policy, ev, meta, files: 0, served: vec![] };
+    w.config(path);
+    w.served
+}
+
+/// Port of `host:port`, `[v6]:port` or `:port`.
+fn addr_port(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')?.1.parse().ok()
 }
 
 /// Explicitly configured settings; None inherits from the enclosing level.
@@ -145,13 +149,60 @@ struct Walk<'a> {
     server: Server,
     policy: &'a Policy,
     ev: &'a mut Evidence,
+    meta: &'a mut LocalMeta,
     files: usize,
+    served: Vec<Served>,
 }
 
 impl Walk<'_> {
+    fn config(&mut self, path: &Path) {
+        let Some(text) = self.read(path, true) else { return };
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        match self.server {
+            Server::Nginx | Server::Caddy => {
+                let Some(nodes) = self.parse(path, &text) else { return };
+                let nodes = self.splice(nodes, dir, 0, &mut BTreeMap::new());
+                if self.server == Server::Nginx {
+                    nginx(self, &nodes, dir);
+                } else {
+                    caddy(self, &nodes);
+                }
+            }
+            Server::Haproxy => haproxy(self, path, &text),
+            Server::Apache => {
+                let mut a = Apache { root: dir.to_path_buf(), server: Tls::default(), vhost: None, sites: vec![] };
+                apache(self, &mut a, path, &text, 0);
+                for v in std::mem::take(&mut a.sites) {
+                    let served = self.serve(&v.ports, v.names.iter().map(String::as_str), &[]);
+                    self.site(&v.file, v.line, &v.tls.or(&a.server), None, served);
+                }
+            }
+            Server::Envoy => envoy(self, path, dir, &text),
+            Server::Postgres => postgres(self, path, dir, &text, 0),
+            Server::Redis => redis(self, path, dir, &text, 0),
+        }
+    }
+
+    /// Record that a block serves TLS on `ports`, once each, and is explicitly
+    /// the default on any also in `defaults`. Returns whether there are any.
+    fn serve<'n>(
+        &mut self,
+        ports: &[Option<u16>],
+        names: impl IntoIterator<Item = &'n str> + Clone,
+        defaults: &[Option<u16>],
+    ) -> bool {
+        for (i, p) in ports.iter().enumerate() {
+            if !ports[..i].contains(p) {
+                self.served.push(Served::new(*p, names.clone(), defaults.contains(p)));
+            }
+        }
+        !ports.is_empty()
+    }
+
     fn cover(&mut self, path: &Path, check: Check, required: bool, complete: bool, reason: Reason) {
         let loc = path.to_string_lossy();
-        self.ev.cover(self.target, &context("file", &[&loc]), &loc, check, required, complete, reason);
+        let ctx = self.meta.context("file", &[&loc]);
+        self.ev.cover(self.target, &ctx, &loc, check, required, complete, reason);
     }
 
     /// Read one configuration file within the file budget.
@@ -234,11 +285,13 @@ impl Walk<'_> {
         out
     }
 
-    /// Record one TLS-serving block's configured groups, versions and keys.
-    fn site(&mut self, file: &Path, line: usize, t: &Tls, caddy_key_type: Option<&str>) {
+    /// Record one TLS block's configured groups, versions and keys. A `served`
+    /// block with none is recorded as read, so that it is known to exist.
+    fn site(&mut self, file: &Path, line: usize, t: &Tls, caddy_key_type: Option<&str>, served: bool) {
+        let before = (self.ev.observations.len(), self.ev.coverage.len());
         let f = file.to_string_lossy();
         let loc = format!("{f}:{line}");
-        let ctx = context("web-config", &[&f, &line.to_string()]);
+        let ctx = self.meta.context("web-config", &[&f, &line.to_string()]);
         for g in t.groups.iter().flatten() {
             let alg = self.policy.recognize("tls-group", group_code(g).unwrap_or(g));
             self.offer(&ctx, &loc, Role::TlsKex, Axis::Kex, alg);
@@ -257,6 +310,9 @@ impl Walk<'_> {
             let fingerprint = sha256_hex(format!("caddy-key-type\0{f}\0{line}").as_bytes());
             let facts = Facts::Key { algorithm, bits, fingerprint, binding: Binding::Configured, set: None };
             self.ev.observe(self.target, &ctx, &loc, Role::TlsLeaf, facts);
+        }
+        if served && before == (self.ev.observations.len(), self.ev.coverage.len()) {
+            self.ev.cover(self.target, &ctx, &loc, Check::FileRead, false, true, Reason::Ok);
         }
     }
 
@@ -550,13 +606,35 @@ fn nginx(w: &mut Walk, nodes: &[Node], dir: &Path) {
         for s in body.iter().filter(|n| n.name == "server") {
             let mut own = Tls::default();
             let mut ssl = false;
+            let (mut ports, mut ssl_ports, mut default_ports, mut names) = (vec![], vec![], vec![], vec![]);
             for n in s.block.as_deref().unwrap_or_default() {
                 nginx_directive(&mut own, n, dir);
                 ssl |= n.name == "listen" && n.args.iter().any(|a| a == "ssl");
                 ssl |= n.name == "ssl" && n.args.iter().any(|a| a == "on");
+                if n.name == "server_name" {
+                    names.extend(n.args.iter().map(String::as_str));
+                }
+                let flag = |f: &str| n.args.iter().any(|a| a == f);
+                if n.name == "listen"
+                    && let Some(addr) = n.args.first().filter(|a| !a.starts_with("unix:") && !flag("quic"))
+                {
+                    let port = match addr.parse() {
+                        Ok(p) => Some(p),
+                        Err(_) if addr.ends_with(']') || !addr.contains(':') && !addr.contains('-') => Some(80),
+                        Err(_) => addr_port(addr),
+                    };
+                    ports.push(port);
+                    if flag("ssl") {
+                        ssl_ports.push(port);
+                    }
+                    if flag("default_server") {
+                        default_ports.push(port);
+                    }
+                }
             }
             if ssl || own.certs.is_some() {
-                w.site(&s.file, s.line, &own.or(&base), None);
+                let served = w.serve(if ssl_ports.is_empty() { &ports } else { &ssl_ports }, names, &default_ports);
+                w.site(&s.file, s.line, &own.or(&base), None, served);
             }
         }
     }
@@ -582,6 +660,7 @@ fn caddy(w: &mut Walk, nodes: &[Node]) {
             _ => None,
         })
         .unwrap_or("p256");
+    let https_port = global.iter().find(|n| n.name == "https_port").map_or(Some(443), |n| n.args.first()?.parse().ok());
     for site in nodes.iter().filter(|n| !n.name.is_empty() && n.block.is_some()) {
         let addrs: Vec<&str> = std::iter::once(&site.name)
             .chain(&site.args)
@@ -613,9 +692,40 @@ fn caddy(w: &mut Walk, nodes: &[Node]) {
                 }
             }
         }
+        let explicit = site.block.iter().flatten().any(|n| n.name == "tls");
+        let mut by_port: Vec<(Option<u16>, Vec<&str>)> = vec![];
+        for (port, host) in addrs.iter().filter_map(|a| caddy_address(a, https_port, explicit)) {
+            match by_port.iter_mut().find(|(p, _)| *p == port) {
+                Some((_, hosts)) => hosts.push(host),
+                None => by_port.push((port, vec![host])),
+            }
+        }
+        let mut served = false;
+        for (port, hosts) in by_port {
+            served |= w.serve(&[port], hosts, &[]);
+        }
         let auto = !internal && t.certs.is_none() && addrs.iter().any(|a| public_name(a));
-        w.site(&site.file, site.line, &t, auto.then_some(key));
+        w.site(&site.file, site.line, &t, auto.then_some(key), served);
     }
+}
+
+/// Port and host of a Caddy site address served over TLS. Without a `tls`
+/// directive (`explicit`), an address naming no host is plain HTTP unless it
+/// is on the HTTPS port.
+fn caddy_address(addr: &str, https_port: Option<u16>, explicit: bool) -> Option<(Option<u16>, &str)> {
+    if addr.starts_with("http://") {
+        return None;
+    }
+    let a = addr.strip_prefix("https://").unwrap_or(addr);
+    let a = a.split('/').next().unwrap_or("");
+    let (host, port) = match a.rsplit_once(':') {
+        // A colon inside `[v6]` or `{$ENV:default}` does not start a port.
+        Some((h, p)) if !p.ends_with([']', '}']) || p.starts_with('{') => (h, p.parse().ok()),
+        _ if a.contains('{') => (a, None),
+        _ => (a, https_port),
+    };
+    let tls = !host.is_empty() || explicit || addr.starts_with("https://") || port.is_none() || port == https_port;
+    (tls && port != Some(80)).then_some((port, host))
 }
 
 /// Caddy obtains a publicly trusted certificate for this site address.
@@ -696,7 +806,10 @@ fn haproxy(w: &mut Walk, path: &Path, text: &str) {
                     }
                 }
                 t.versions = haproxy_versions(&ver);
-                w.site(path, s.line, &t, None);
+                let addrs = a.first().map_or("", String::as_str).split(',');
+                let tcp = addrs.filter(|x| !["/", "unix@", "abns@", "quic"].iter().any(|s| x.starts_with(s)));
+                let served = w.serve(&tcp.map(addr_port).collect::<Vec<_>>(), [], &[]);
+                w.site(path, s.line, &t, None, served);
             }
             _ => {}
         }
@@ -730,9 +843,19 @@ fn haproxy_versions(opts: &[String]) -> Option<Vec<u16>> {
 struct Apache {
     root: PathBuf,
     server: Tls,
-    /// Open `<VirtualHost>`: file, line, settings, `SSLEngine on`.
-    vhost: Option<(PathBuf, usize, Tls, bool)>,
-    sites: Vec<(PathBuf, usize, Tls)>,
+    /// The open `<VirtualHost>`.
+    vhost: Option<VirtualHost>,
+    sites: Vec<VirtualHost>,
+}
+
+struct VirtualHost {
+    file: PathBuf,
+    line: usize,
+    tls: Tls,
+    /// `SSLEngine on`.
+    ssl: bool,
+    ports: Vec<Option<u16>>,
+    names: Vec<String>,
 }
 
 /// Server-level SSL* directives are inherited by `<VirtualHost>` blocks
@@ -751,16 +874,25 @@ fn apache(w: &mut Walk, a: &mut Apache, path: &Path, text: &str, depth: u32) {
                 return w.cover(path, Check::ArtifactParse, true, false, Reason::ParseError);
             }
             if name == "virtualhost"
-                && let Some((f, l, t, true)) = a.vhost.take()
+                && let Some(v) = a.vhost.take()
+                && v.ssl
             {
-                a.sites.push((f, l, t));
+                a.sites.push(v);
             }
             continue;
         }
         if let Some(name) = k.strip_prefix('<') {
             let name = name.trim_end_matches('>').to_string();
             if name == "virtualhost" {
-                a.vhost = Some((path.to_path_buf(), s.line, Tls::default(), false));
+                let addrs = args.iter().map(|x| x.trim_end_matches('>')).filter(|x| !x.is_empty());
+                a.vhost = Some(VirtualHost {
+                    file: path.to_path_buf(),
+                    line: s.line,
+                    tls: Tls::default(),
+                    ssl: false,
+                    ports: addrs.map(addr_port).collect(),
+                    names: vec![],
+                });
             }
             open.push(name);
             continue;
@@ -774,12 +906,22 @@ fn apache(w: &mut Walk, a: &mut Apache, path: &Path, text: &str, depth: u32) {
             }
             ("sslengine", [v]) => {
                 if let Some(vh) = &mut a.vhost {
-                    vh.3 = v.eq_ignore_ascii_case("on");
+                    vh.ssl = v.eq_ignore_ascii_case("on");
+                }
+            }
+            ("servername" | "serveralias", names) => {
+                if let Some(vh) = &mut a.vhost {
+                    // `ServerName [scheme://]host[:port]`
+                    let host = |n: &String| {
+                        let n = n.rsplit_once("://").map_or(n.as_str(), |(_, h)| h);
+                        n.split(':').next().unwrap_or("").to_string()
+                    };
+                    vh.names.extend(names.iter().map(host));
                 }
             }
             _ => {
                 let t = match &mut a.vhost {
-                    Some(vh) => &mut vh.2,
+                    Some(vh) => &mut vh.tls,
                     None => &mut a.server,
                 };
                 match (k.as_str(), args) {
@@ -864,7 +1006,7 @@ fn envoy(w: &mut Walk, path: &Path, dir: &Path, text: &str) {
             }
         }
         if b.tls.groups.is_some() || b.tls.versions.is_some() || b.tls.certs.is_some() {
-            w.site(path, b.line, &b.tls, None);
+            w.site(path, b.line, &b.tls, None, false);
         }
     };
     let mut cur: Option<Block> = None;
@@ -963,6 +1105,7 @@ fn postgres(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
         min_ver: Option<u16>,
         max_ver: Option<u16>,
         cert: Option<PathBuf>,
+        port: Option<u16>,
         line: usize,
     }
     fn parse_pg(w: &mut Walk, pg: &mut Pg, dir: &Path, text: &str, depth: u32) {
@@ -992,6 +1135,7 @@ fn postgres(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
                         pg.line = line_no;
                     }
                 }
+                "port" => pg.port = v.parse().ok(),
                 "ssl_groups" => {
                     let gs = list(v, ':');
                     if !gs.is_empty() {
@@ -1027,11 +1171,12 @@ fn postgres(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
             }
         }
     }
-    let mut pg = Pg { ssl: None, groups: None, ecdh_curve: None, min_ver: None, max_ver: None, cert: None, line: 0 };
+    let mut pg = Pg { ssl: None, groups: None, ecdh_curve: None, min_ver: None, max_ver: None, cert: None, port: Some(5432), line: 0 };
     parse_pg(w, &mut pg, dir, text, depth);
     if pg.ssl == Some(false) {
         return;
     }
+    let served = pg.ssl == Some(true) && w.serve(&[pg.port], [], &[]);
     let groups = pg.groups.or(pg.ecdh_curve);
     let versions = if pg.min_ver.is_some() || pg.max_ver.is_some() {
         let min = pg.min_ver.unwrap_or(771);
@@ -1041,19 +1186,14 @@ fn postgres(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
         None
     };
     let certs = pg.cert.map(|p| vec![(p, false)]);
-    if pg.ssl == Some(true) || groups.is_some() || versions.is_some() || certs.is_some() {
-        let t = Tls { groups, versions, certs };
-        if t.groups.is_some() || t.versions.is_some() || t.certs.is_some() {
-            w.site(path, pg.line.max(1), &t, None);
-        }
-    }
+    w.site(path, pg.line.max(1), &Tls { groups, versions, certs }, None, served);
 }
 
 /// Redis `redis.conf`: reads `tls-port`, `tls-groups`, `tls-protocols`,
 /// `tls-cert-file`, and `include`.
 fn redis(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
     struct Rd {
-        tls_port: bool,
+        tls_port: Option<u16>,
         tls: Tls,
         line: usize,
     }
@@ -1068,7 +1208,7 @@ fn redis(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
                     }
                 }
                 ("tls-port", [p]) => {
-                    rd.tls_port = p.parse::<u16>().is_ok_and(|n| n > 0);
+                    rd.tls_port = p.parse().ok().filter(|n| *n > 0);
                     if rd.line == 0 {
                         rd.line = s.line;
                     }
@@ -1099,20 +1239,17 @@ fn redis(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
             }
         }
     }
-    let mut rd = Rd { tls_port: false, tls: Tls::default(), line: 0 };
+    let mut rd = Rd { tls_port: None, tls: Tls::default(), line: 0 };
     parse_redis(w, &mut rd, dir, text, depth);
-    if (rd.tls_port || rd.tls.groups.is_some() || rd.tls.versions.is_some() || rd.tls.certs.is_some())
-        && (rd.tls.groups.is_some() || rd.tls.versions.is_some() || rd.tls.certs.is_some())
-    {
-        w.site(path, rd.line.max(1), &rd.tls, None);
-    }
+    let served = rd.tls_port.is_some() && w.serve(&[rd.tls_port], [], &[]);
+    w.site(path, rd.line.max(1), &rd.tls, None, served);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Profile;
-    use crate::evidence::Snapshot;
+    use crate::evidence::{Snapshot, context};
     use crate::policy::evaluate;
 
     const EC: &str = include_str!("../../tests/fixtures/ecdsa-p256.crt");
@@ -1130,7 +1267,7 @@ mod tests {
 
     fn run(server: Server, path: &Path) -> Evidence {
         let mut ev = Evidence::default();
-        collect("t", server, path, Policy::embedded(), &mut ev);
+        collect("t", server, path, Policy::embedded(), &mut ev, &mut LocalMeta::default());
         ev
     }
 

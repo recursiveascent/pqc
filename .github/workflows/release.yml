@@ -25,6 +25,17 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Build static binary
         run: nix build --print-build-logs .#pqc-static
+      - name: Check binary is static and runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="result/bin/pqc"
+          HEADERS="$(readelf --wide --program-headers --dynamic "$BIN")"
+          if grep -E 'INTERP|NEEDED' <<<"$HEADERS"; then
+            echo "error: $BIN is dynamically linked" >&2
+            exit 1
+          fi
+          "$BIN" --version
       - name: Package archive
         shell: bash
         run: |

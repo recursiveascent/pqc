@@ -130,6 +130,12 @@ pub enum Facts {
     },
 }
 
+impl Facts {
+    pub fn software(product: SoftwareProduct, version: Vec<u32>, provenance: SoftwareProvenance) -> Facts {
+        Facts::Software { product: product.as_str().into(), version, provenance: provenance.as_str().into() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -244,6 +250,132 @@ impl Snapshot {
 
     pub fn partial(&self) -> bool {
         self.coverage.iter().any(Coverage::gap)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum OsKind { Linux, Macos, Freebsd, Openbsd, Windows, Other }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchKind { X86_64, Aarch64, Other }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum InitSystem { Systemd, Launchd, Openrc, BsdRc, Unknown }
+
+/// What remediation advice needs to know about an examined machine.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct HostFacts {
+    pub hostname: String,
+    pub os: OsKind,
+    pub arch: ArchKind,
+    pub is_root: bool,
+    pub init_system: InitSystem,
+    /// A system-wide policy (macOS `crypto.conf`, RHEL crypto-policies) sets
+    /// SSH algorithms.
+    pub crypto_policies: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<String>,
+}
+
+impl HostFacts {
+    /// Facts about the machine pqc is running on.
+    pub fn local(hostname: String, is_root: bool) -> HostFacts {
+        let exists = |p: &str| std::path::Path::new(p).exists();
+        let os = match std::env::consts::OS {
+            "linux" => OsKind::Linux,
+            "macos" => OsKind::Macos,
+            "freebsd" => OsKind::Freebsd,
+            "openbsd" => OsKind::Openbsd,
+            "windows" => OsKind::Windows,
+            _ => OsKind::Other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => ArchKind::X86_64,
+            "aarch64" => ArchKind::Aarch64,
+            _ => ArchKind::Other,
+        };
+        let init_system = match os {
+            OsKind::Macos => InitSystem::Launchd,
+            OsKind::Freebsd | OsKind::Openbsd => InitSystem::BsdRc,
+            OsKind::Linux if exists("/run/systemd/system") => InitSystem::Systemd,
+            OsKind::Linux if exists("/run/openrc") => InitSystem::Openrc,
+            _ => InitSystem::Unknown,
+        };
+        HostFacts {
+            hostname,
+            os,
+            arch,
+            is_root,
+            init_system,
+            crypto_policies: exists("/etc/ssh/crypto.conf") || exists("/etc/crypto-policies/state/current"),
+            home_dir: std::env::var("HOME").ok().filter(|h| h.starts_with('/') && !h.chars().any(char::is_control)),
+        }
+    }
+}
+
+/// The software whose configuration or files an observation came from.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ObservationSource {
+    OpensshServer, OpensshClient, X509Store, X509File, WebNginx, WebCaddy,
+    WebHaproxy, WebApache, WebEnvoy, DbPostgres, DbRedis, VpnWireguard,
+    VpnOpenvpn, VpnStrongswan, VpnTailscale, AgeSops, GitSigning, Openpgp,
+    ListenerProbe,
+}
+
+/// Whether a key file holds the private key or only names the public one.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KeyMaterial { PrivateKeyContainer, PublicOnlyReference }
+
+/// Ties a server configuration to the listener it governs.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceBinding {
+    pub listener_index: Option<usize>,
+    pub source: ObservationSource,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    pub default_server: bool,
+    pub ambiguous: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoftwareProduct {
+    #[serde(rename = "OPENSSH")] Openssh,
+    #[serde(rename = "DEBIAN")] Debian,
+    #[serde(rename = "TAILSCALE")] Tailscale,
+    #[serde(rename = "TAILSCALE_CLASSICAL_PEERS")] TailscaleClassicalPeers,
+}
+
+impl SoftwareProduct {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoftwareProduct::Openssh => "OPENSSH",
+            SoftwareProduct::Debian => "DEBIAN",
+            SoftwareProduct::Tailscale => "TAILSCALE",
+            SoftwareProduct::TailscaleClassicalPeers => "TAILSCALE_CLASSICAL_PEERS",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoftwareProvenance {
+    #[serde(rename = "SELF_REPORTED")] SelfReported,
+    #[serde(rename = "tailscale-status")] TailscaleStatus,
+}
+
+impl SoftwareProvenance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoftwareProvenance::SelfReported => "SELF_REPORTED",
+            SoftwareProvenance::TailscaleStatus => "tailscale-status",
+        }
     }
 }
 
