@@ -21,7 +21,7 @@ Commands:
   ssh [name]      SSH into the VM
 
 Options:
-  --build         Force recompiling the Linux pqc binary on the VM
+  --build         Force rebuilding the Linux pqc binary
 EOF
 }
 
@@ -48,8 +48,7 @@ vm_exists() {
 }
 
 wait_for_ssh() {
-  local i
-  for i in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     if ssh "${SSH_OPTS[@]}" "$HOST" true 2>/dev/null; then
       return 0
     fi
@@ -63,13 +62,24 @@ cache_is_fresh() {
   [[ "$REBUILD_BIN" == "0" && -x "$CACHE_BIN" ]] || return 1
   local newer
   newer="$(find "$REPO_ROOT/crates" "$REPO_ROOT/policy" "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" \
+    "$REPO_ROOT/flake.nix" "$REPO_ROOT/flake.lock" \
     -type f -newer "$CACHE_BIN" -print -quit 2>/dev/null || true)"
   [[ -z "$newer" ]]
 }
 
+build_with_nix() {
+  command -v nix >/dev/null 2>&1 || return 1
+  echo "==> Building static Linux pqc with Nix..."
+  local out
+  out="$(nix build --no-link --print-out-paths "path:${REPO_ROOT}#packages.x86_64-linux.pqc-static")" || return 1
+  mkdir -p "$(dirname "$CACHE_BIN")"
+  install -m 0755 "${out}/bin/pqc" "$CACHE_BIN"
+}
+
 install_pqc() {
-  if cache_is_fresh; then
-    echo "==> Uploading cached Linux pqc binary to ${HOST}..."
+  # Without Nix or a Linux builder, build on the VM.
+  if cache_is_fresh || build_with_nix; then
+    echo "==> Uploading Linux pqc binary to ${HOST}..."
     scp "${SSH_OPTS[@]}" -q "$CACHE_BIN" "${HOST}:/tmp/pqc"
     ssh "${SSH_OPTS[@]}" "$HOST" "sudo install -m 0755 /tmp/pqc /usr/local/bin/pqc && rm -f /tmp/pqc"
   else

@@ -8,6 +8,16 @@ See a [sanitized sample HTML report](https://recursiveascent.github.io/pqc/sampl
 
 ## Quick start
 
+### Run or install with Nix
+
+```sh
+# Run without installing
+nix run github:recursiveascent/pqc
+
+# Install into your profile
+nix profile install github:recursiveascent/pqc
+```
+
 ### Download a pre-built binary
 
 Grab the latest archive from the [`v0.2.1` release](https://github.com/recursiveascent/pqc/releases/tag/v0.2.1) (verified against [`SHA256SUMS.txt`](https://github.com/recursiveascent/pqc/releases/download/v0.2.1/SHA256SUMS.txt)):
@@ -29,7 +39,15 @@ install -m 755 pqc-v0.2.1-aarch64-apple-darwin/pqc /usr/local/bin/pqc
 
 ### Build from source
 
-Build `pqc` with a Rust toolchain that supports Rust 2024 (Rust 1.85 or newer):
+With Nix:
+
+```sh
+nix build        # build ./result/bin/pqc
+nix flake check  # run tests and clippy
+nix develop      # open a development shell
+```
+
+Without Nix, use a Rust toolchain that supports Rust 2024 (Rust 1.85 or newer):
 
 ```sh
 cargo build --release --locked
@@ -248,7 +266,8 @@ External coding agents can use `pqc` to run repeatable fix-and-verify loops:
 Run the test suite:
 
 ```sh
-cargo test --locked
+nix flake check      # with Nix; also runs clippy
+cargo test --locked  # without Nix
 ```
 
 ## Out of scope

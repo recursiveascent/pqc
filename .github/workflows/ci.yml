@@ -17,11 +17,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run tests
-        run: cargo test --locked
-      - name: Build release binary
-        run: cargo build --release --locked
-      - name: Smoke check CLI
-        run: ./target/release/pqc --version
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Run tests and clippy
+        run: nix flake check --print-build-logs
+      - name: Build and smoke check CLI
+        run: |
+          nix build .#pqc
+          ./result/bin/pqc --version
+      - name: Build and smoke check static CLI
+        if: runner.os == 'Linux'
+        run: |
+          nix build --print-build-logs .#pqc-static
+          ./result/bin/pqc --version

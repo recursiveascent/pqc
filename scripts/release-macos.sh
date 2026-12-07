@@ -7,7 +7,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
-DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 PUBLISH=1
 DRY_RUN=0
 NOTES_FILE=""
@@ -16,9 +16,10 @@ usage() {
   cat <<'EOF'
 Usage: scripts/release-macos.sh [options] <tag>
 
-Build aarch64-apple-darwin and x86_64-apple-darwin release tarballs locally,
-upload them to the GitHub Release for <tag>, refresh SHA256SUMS.txt with the
-CI-built Linux archives, and publish the draft release.
+Build aarch64-apple-darwin and x86_64-apple-darwin release tarballs locally with
+Nix (cargo for x86_64 if Nix cannot build x86_64-darwin), upload them to the
+GitHub Release for <tag>, refresh SHA256SUMS.txt with the CI-built Linux
+archives, and publish the draft release.
 
 Options:
   --draft               Upload assets and checksums without publishing the draft
@@ -27,7 +28,7 @@ Options:
   -h, --help            Show this help
 
 Environment:
-  MACOSX_DEPLOYMENT_TARGET   Minimum macOS version (default: 13.0)
+  MACOSX_DEPLOYMENT_TARGET   Minimum macOS version for cargo builds (default: 14.0)
 EOF
 }
 
@@ -85,14 +86,26 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
   exit 1
 fi
 
-for target in "${TARGETS[@]}"; do
-  if ! rustup target list --installed | grep -qx "$target"; then
-    echo "error: missing Rust target '$target' (run: rustup target add $target)" >&2
-    exit 1
-  fi
-done
+if ! command -v nix >/dev/null 2>&1; then
+  echo "error: nix not found" >&2
+  exit 1
+fi
 
+X86_64_VIA_NIX=0
+if [[ "$(uname -m)" == x86_64 || " $(nix config show extra-platforms) " == *" x86_64-darwin "* ]]; then
+  X86_64_VIA_NIX=1
+elif ! rustup target list --installed 2>/dev/null | grep -x x86_64-apple-darwin >/dev/null; then
+  echo "error: cannot build x86_64-apple-darwin; either:" >&2
+  echo "  add 'extra-platforms = x86_64-darwin' to nix.conf (needs Rosetta), or" >&2
+  echo "  run: rustup target add x86_64-apple-darwin" >&2
+  exit 1
+fi
+
+FLAKE="path:${REPO_ROOT}"
 if [[ "$DRY_RUN" -eq 0 ]]; then
+  # Building the pushed tag embeds its commit SHA and does not read the local
+  # .git, which Nix rejects when jj workspaces set relativeWorktrees.
+  FLAKE="github:recursiveascent/pqc/${TAG}"
   if ! gh release view "$TAG" >/dev/null 2>&1; then
     echo "error: GitHub Release '$TAG' does not exist yet." >&2
     echo "Wait for the Linux Release workflow to create the draft release, then re-run." >&2
@@ -104,15 +117,25 @@ DIST="$(mktemp -d "${TMPDIR:-/tmp}/pqc-release-${TAG}.XXXXXX")"
 trap 'rm -rf "$DIST"' EXIT
 
 for target in "${TARGETS[@]}"; do
-  echo "==> Building ${target} (MACOSX_DEPLOYMENT_TARGET=${DEPLOYMENT_TARGET})"
-  MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
-    PQC_GIT_SHA="$TAG_SHA" \
-    cargo build --release --locked --target "$target"
+  if [[ "$target" == aarch64-apple-darwin || "$X86_64_VIA_NIX" -eq 1 ]]; then
+    echo "==> Building ${target} with Nix (${FLAKE})"
+    OUT="$(nix build --no-link --print-out-paths "${FLAKE}#packages.${target/-apple-/-}.pqc")"
+    BIN="${OUT}/bin/pqc"
+  else
+    echo "==> Building ${target} with cargo (MACOSX_DEPLOYMENT_TARGET=${DEPLOYMENT_TARGET})"
+    # rustc 1.92 strip misaligns the Mach-O string table, and macOS 27 refuses to
+    # load the resulting proc-macro dylibs.
+    MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+      CARGO_PROFILE_RELEASE_STRIP=none \
+      PQC_GIT_SHA="$TAG_SHA" \
+      cargo build --release --locked --target "$target"
+    BIN="target/${target}/release/pqc"
+  fi
 
   NAME="pqc-${TAG}-${target}"
   STAGE="${DIST}/${NAME}"
   mkdir -p "${STAGE}/skills/pqc"
-  cp "target/${target}/release/pqc" "${STAGE}/"
+  install -m 755 "$BIN" "${STAGE}/pqc"
   cp README.md LICENSE "${STAGE}/"
   cp skills/pqc/SKILL.md "${STAGE}/skills/pqc/"
   COPYFILE_DISABLE=1 tar -C "$DIST" -czf "${DIST}/${NAME}.tar.gz" "${NAME}"
