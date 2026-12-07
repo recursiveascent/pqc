@@ -15,9 +15,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +25,26 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install musl C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build static binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --bin pqc --target ${{ matrix.target }}
+      - name: Check binary is static and runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/pqc"
+          HEADERS="$(readelf --wide --program-headers --dynamic "$BIN")"
+          if grep -E 'INTERP|NEEDED' <<<"$HEADERS"; then
+            echo "error: $BIN is dynamically linked" >&2
+            exit 1
+          fi
+          "$BIN" --version
       - name: Package archive
         shell: bash
         run: |

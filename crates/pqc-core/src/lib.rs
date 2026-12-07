@@ -14,6 +14,7 @@ pub mod policy;
 pub mod report;
 pub mod scope;
 pub mod store;
+pub mod verify_release;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
