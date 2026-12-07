@@ -425,7 +425,7 @@ fn line_of(locator: &str) -> Option<&str> {
 /// Escape control characters in anything filesystem-derived. A file name
 /// holding a newline could otherwise start a new instruction line in a report
 /// or a copied agent prompt. Paths without control characters pass unchanged.
-pub(crate) fn sanitize_path(p: &str) -> String {
+pub fn sanitize_path(p: &str) -> String {
     if !p.chars().any(char::is_control) {
         return p.to_string();
     }

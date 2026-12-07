@@ -8,12 +8,19 @@ mod fleet_ssh;
 use fleet_ssh::{Collected, HostError, Note, Probe, SshScanConfig};
 use pqc_core::bundle::{MAX_BUNDLE_BYTES, collect_local_bundle, validate_and_materialize_bundle};
 use pqc_core::evidence::{ArchKind, HostFacts, InitSystem, OsKind, Reason, ServiceBinding, Snapshot};
-use pqc_core::fleet::{DEFAULT_MAX_AGE, DiffVantage, ExpectResolvedOutcome, FleetHost, HostMode, Vantage, evaluate_expect_resolved, host_diff};
-use pqc_core::packet::{PacketError, packet};
-use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
-use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, plural, render_html, report, severity_word, step_lines};
+use pqc_core::fleet::{
+    DEFAULT_MAX_AGE, DiffVantage, ExpectResolvedOutcome, FleetHost, FleetIssue, FleetReport, FleetReportOptions, HostMode,
+    HostSnapshotMeta, HostStatus, Vantage, build_fleet_report, evaluate_expect_resolved, host_diff, render_fleet_prompt,
+};
+use pqc_core::html::render_fleet_html;
+use pqc_core::packet::{PacketError, fleet_packet, packet};
+use pqc_core::policy::{Assessment, Finding, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
+use pqc_core::report::{
+    HtmlOptions, Issue, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, plural, render_html, report,
+    sanitize_path, severity_word, step_lines,
+};
 use pqc_core::scope::{Inventory, ScopeError, parse_endpoint_uri};
-use pqc_core::store::{DecisionInput, Store, StoreError};
+use pqc_core::store::{DecisionInput, Store, StoreError, StoredSnapshot};
 use pqc_core::vantage_drift::check_vantage_disagreement_report;
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
 use serde_json::{Value, json};
@@ -61,6 +68,10 @@ advanced: pqc [--db PATH] COMMAND
                 [--jobs N] [--max-age 7d] [--profile PROFILE] [--strict] [--expect-resolved HASH] [--html FILE] [--json]
                 logs in to the fleet's SSH hosts to examine them, changing nothing, and probes their endpoints from here
            import --host NAME [FILE|-] [--profile PROFILE] [--strict] [--expect-resolved HASH]
+           report [--profile PROFILE] [--max-age 7d] [--strict] [--redact-graph] [--html FILE] [--json]
+                  the latest results of every host; --redact-graph leaves out which hosts share or trust a key
+           packet --host NAME --finding HASH [--profile PROFILE]
+           prompt [ISSUE_ID ...] [--host NAME] [--auto] [--profile PROFILE]
   skill    print the embedded agent skill (skills/pqc/SKILL.md)
   version  print the pqc version (-V, --version)
 profiles: IMMEDIATE_HYBRID (default), CNSA_2_0_STRICT, STOPGAP_NO_256_ECC";
@@ -102,6 +113,16 @@ impl From<StoreError> for Fail {
     }
 }
 
+impl From<PacketError> for Fail {
+    fn from(e: PacketError) -> Fail {
+        match e {
+            PacketError::FindingCompliant => invalid("FINDING_COMPLIANT", "finding passes the profile"),
+            PacketError::EvidenceMismatch => invalid("EVIDENCE_MISMATCH", "evidence does not belong to target"),
+            PacketError::InvalidIdentifier => invalid("INVALID_IDENTIFIER", "non-catalog identifier in evidence"),
+        }
+    }
+}
+
 impl From<ScopeError> for Fail {
     fn from(e: ScopeError) -> Fail {
         invalid(e.code, e.detail)
@@ -133,7 +154,7 @@ struct Args {
 
 const BOOL_FLAGS: &[&str] = &[
     "--active", "--all", "--auto", "--import", "--json", "--local", "--no-probe", "--no-stage", "--probe-only", "--public",
-    "--strict", "--sudo",
+    "--redact-graph", "--strict", "--sudo",
 ];
 /// Flags that may be repeated.
 const MULTI_FLAGS: &[&str] = &["--endpoint"];
@@ -591,7 +612,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let _lock = acquire_lock(db)?;
 
     eprintln!("pqc: looking at this machine…");
-    let mut disc = discover::this_machine_as(host).1;
+    let (facts, mut disc) = discover::this_machine_as(host);
     for (arg, label) in &hosts {
         eprintln!("pqc: looking up {label}…");
         for t in discover::named(arg, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
@@ -611,9 +632,8 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     inv.validate()?;
     let active = inv.targets.iter().any(|t| t.endpoint.is_some());
     let plan = scope::plan(&inv, None, active, &policy.hash)?;
-    let labels: Vec<String> = hosts.iter().map(|(_, l)| l.clone()).collect();
-    let mut checked = vec!["this machine".to_string()];
-    checked.extend(labels.iter().cloned());
+    let mut checked = vec![facts.hostname];
+    checked.extend(hosts.into_iter().map(|(_, l)| l));
     let checked_label = checked.join(", ");
 
     let ev = collect::run(&inv, &plan, policy, &mut |s| eprintln!("pqc: {s}…"));
@@ -656,7 +676,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         })
     });
     let agent_prompt = batch_prompt(&rep, profile, Some(id), Some(&checked_label));
-    let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &labels, id, captured_at));
+    let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &checked, id, captured_at));
     Ok(Ok_ {
         exit: gate_exit(gate.status),
         data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment, "agent_prompt": agent_prompt}),
@@ -821,42 +841,53 @@ fn ago(secs: i64) -> String {
     }
 }
 
+fn styled(code: &str, s: &str) -> String {
+    if std::env::var_os("NO_COLOR").is_none() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+}
+
+fn bold(s: &str) -> String {
+    styled("1", s)
+}
+
+fn red(s: &str) -> String {
+    styled("1;31", s)
+}
+
+/// Section, heading, what is in it, and what to call the steps.
+const SECTIONS: [(Section, &str, &str, &str); 4] = [
+    (Section::Automatic, "AUTOMATIC FIXES", "local upgrades and config changes — no key distribution or migration", "Fix"),
+    (Section::OperatorAction, "REQUIRES OPERATOR ACTION", "key rotation, distribution, or data migration", "Fix"),
+    (Section::CheckManually, "CHECK", "", "What to do"),
+    (Section::WaitingOnOthers, "WAITING ON OTHERS", "", "What you can do"),
+];
+
+fn section_heading(heading: &str, subtitle: &str, n: usize) -> String {
+    let heading = bold(&format!("{heading} ({n})"));
+    if subtitle.is_empty() { heading } else { format!("{heading} ({subtitle})") }
+}
+
+fn severity(i: &Issue) -> String {
+    let word = severity_word(i.severity).to_uppercase();
+    let word = if i.conditional { format!("{word} IF IN USE") } else { word };
+    if i.severity == Some(pqc_core::Tier::P0) { red(&word) } else { word }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], profile: Profile, hosts: &[String], id: i64, now: i64) -> String {
+fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], profile: Profile, checked: &[String], id: i64, now: i64) -> String {
     use std::fmt::Write;
-    let color = std::env::var_os("NO_COLOR").is_none();
-    let bold = |s: &str| if color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
-    let red = |s: &str| if color { format!("\x1b[1;31m{s}\x1b[0m") } else { s.to_string() };
     let mut o = String::new();
-    let mut checked = vec!["this machine".to_string()];
-    checked.extend(hosts.iter().cloned());
     let _ = writeln!(o, "\n{}  (profile {})", bold(&format!("pqc: post-quantum check of {}", checked.join(", "))), profile.as_str());
 
-    let sections = [
-        (Section::Automatic, "AUTOMATIC FIXES", "local upgrades and config changes — no key distribution or migration", "Fix"),
-        (Section::OperatorAction, "REQUIRES OPERATOR ACTION", "key rotation, distribution, or data migration", "Fix"),
-        (Section::CheckManually, "CHECK", "", "What to do"),
-        (Section::WaitingOnOthers, "WAITING ON OTHERS", "", "What you can do"),
-    ];
     let mut n = 0;
-    for (sec, heading, subtitle, fix_label) in sections {
+    for (sec, heading, subtitle, fix_label) in SECTIONS {
         let items: Vec<_> = r.issues.iter().filter(|i| i.section() == sec).collect();
         if items.is_empty() {
             continue;
         }
-        if subtitle.is_empty() {
-            let _ = writeln!(o, "\n{}", bold(&format!("{heading} ({})", items.len())));
-        } else {
-            let _ = writeln!(o, "\n{} ({subtitle})", bold(&format!("{heading} ({})", items.len())));
-        }
+        let _ = writeln!(o, "\n{}", section_heading(heading, subtitle, items.len()));
         for i in items {
             n += 1;
-            let mut sev = severity_word(i.severity).to_uppercase();
-            if i.conditional {
-                sev.push_str(" IF IN USE");
-            }
-            let sev = if i.severity == Some(pqc_core::Tier::P0) { red(&sev) } else { sev };
-            let _ = writeln!(o, "\n {n:>2}. {sev}  {}", i.title);
+            let _ = writeln!(o, "\n {n:>2}. {}  {}", severity(i), i.title);
             for d in &i.details {
                 let _ = writeln!(o, "       {d}");
             }
@@ -1045,11 +1076,7 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         .iter()
         .find(|t| t.id == target_id)
         .ok_or_else(|| invalid("TARGET_NOT_FOUND", target_id))?;
-    let p = packet(finding, &s.snapshot, target, &s.inventory.hash(), profile, Policy::embedded()).map_err(|e| match e {
-        PacketError::FindingCompliant => invalid("FINDING_COMPLIANT", "finding passes the profile"),
-        PacketError::EvidenceMismatch => invalid("EVIDENCE_MISMATCH", "evidence does not belong to target"),
-        PacketError::InvalidIdentifier => invalid("INVALID_IDENTIFIER", "non-catalog identifier in evidence"),
-    })?;
+    let p = packet(finding, &s.snapshot, target, &s.inventory.hash(), profile, Policy::embedded())?;
     Ok(Ok_ {
         data: serde_json::to_value(&p).expect("serializable"),
         exit: 0,
@@ -1059,7 +1086,7 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 }
 
 fn fleet(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let usage = || invalid("USAGE", "fleet (add | remove | list | discover | scan | import)");
+    let usage = || invalid("USAGE", "fleet (add | remove | list | discover | scan | import | report | packet | prompt)");
     let (sub, rest) = raw.split_first().ok_or_else(usage)?;
     match sub.as_str() {
         "add" => fleet_add(db, rest),
@@ -1068,6 +1095,9 @@ fn fleet(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         "discover" => fleet_discover(db, rest),
         "scan" => fleet_scan(db, rest),
         "import" => fleet_import(db, rest),
+        "report" => fleet_report_cmd(db, rest),
+        "packet" => fleet_packet_cmd(db, rest),
+        "prompt" => fleet_prompt_cmd(db, rest),
         _ => Err(usage()),
     }
 }
@@ -1337,8 +1367,7 @@ fn scan_hosts(store: &mut Store, a: &Args) -> Result<Vec<FleetHost>, Fail> {
     let probe_only = a.has("--probe-only");
     let mut hosts = vec![];
     for name in &a.pos {
-        let h = store.get_fleet_host(name)?.filter(|h| h.active);
-        let h = h.ok_or_else(|| invalid("UNKNOWN_HOST", format!("{name:?} is not in the fleet; `pqc fleet add` it first")))?;
+        let h = active_host(store, name)?;
         if h.mode == HostMode::Import && !probe_only {
             let detail = format!("{name} is never logged in to; bring its bundles here with `pqc fleet import`, or use --probe-only");
             return Err(invalid("IMPORT_HOST_NOT_SCANNABLE", detail));
@@ -1384,17 +1413,42 @@ fn scan_hosts(store: &mut Store, a: &Args) -> Result<Vec<FleetHost>, Fail> {
     Ok(hosts)
 }
 
-/// Where a finding was last seen on a host.
-fn vantage_of(store: &Store, host: &FleetHost, key: &str, profile: Profile, policy: &Policy) -> Result<Vantage, Fail> {
-    for v in [Vantage::Local, Vantage::Probe] {
-        for m in store.host_snapshots_for_history(&host.id, v)? {
-            let a = evaluate(&store.snapshot(m.snapshot_id)?.snapshot, policy, profile);
-            if a.findings.iter().any(|f| f.key == key) {
-                return Ok(v);
-            }
+/// A finding on a host, and the latest snapshot with it from either vantage.
+fn last_seen(
+    store: &Store,
+    host: &FleetHost,
+    key: &str,
+    profile: Profile,
+    policy: &Policy,
+) -> Result<Option<(Finding, HostSnapshotMeta, StoredSnapshot)>, Fail> {
+    let mut history = store.host_snapshots_for_history(&host.id, Vantage::Local)?;
+    history.extend(store.host_snapshots_for_history(&host.id, Vantage::Probe)?);
+    history.sort_by_key(|m| std::cmp::Reverse((m.captured_at, m.snapshot_id)));
+    for m in history {
+        let s = store.snapshot(m.snapshot_id)?;
+        if let Some(f) = evaluate(&s.snapshot, policy, profile).findings.into_iter().find(|f| f.key == key) {
+            return Ok(Some((f, m, s)));
         }
     }
-    Ok(if host.mode == HostMode::ProbeOnly { Vantage::Probe } else { Vantage::Local })
+    Ok(None)
+}
+
+/// Where a finding was last seen on a host.
+fn vantage_of(store: &Store, host: &FleetHost, key: &str, profile: Profile, policy: &Policy) -> Result<Vantage, Fail> {
+    let unseen = if host.mode == HostMode::ProbeOnly { Vantage::Probe } else { Vantage::Local };
+    Ok(last_seen(store, host, key, profile, policy)?.map_or(unseen, |(_, m, _)| m.vantage))
+}
+
+fn active_host(store: &Store, name: &str) -> Result<FleetHost, Fail> {
+    let h = store.get_fleet_host(name)?.filter(|h| h.active);
+    h.ok_or_else(|| invalid("UNKNOWN_HOST", format!("{name:?} is not in the fleet; `pqc fleet add` it first")))
+}
+
+fn max_age(a: &Args) -> Result<i64, Fail> {
+    match a.get("--max-age") {
+        None => Ok(DEFAULT_MAX_AGE),
+        Some(d) => parse_duration(d).ok_or_else(|| bad_field("--max-age", "expected a time such as 12h or 7d")),
+    }
 }
 
 fn fleet_scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -1414,10 +1468,7 @@ fn fleet_scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
             bad_field("--jobs", format!("expected a number from 1 to {}", fleet_ssh::MAX_JOBS))
         })?,
     };
-    let max_age = match a.get("--max-age") {
-        None => DEFAULT_MAX_AGE,
-        Some(d) => parse_duration(d).ok_or_else(|| bad_field("--max-age", "expected a time such as 12h or 7d"))?,
-    };
+    let max_age = max_age(&a)?;
     let remote_bin = a.get("--remote-bin").map(str::to_string);
     if remote_bin.as_deref().is_some_and(|p| !valid_remote_bin(p)) {
         return Err(bad_field("--remote-bin", "expected an absolute path of letters, digits and . _ - +"));
@@ -1489,20 +1540,29 @@ fn fleet_scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         3 => "fail",
         _ => "partial",
     };
+    let notes: Vec<String> = results.iter().flat_map(|r| &r.notes).cloned().collect();
+    let hosts_data: Vec<Value> = results.into_iter().map(|r| r.data).collect();
     let data = json!({
         "profile": profile,
         "status": status,
-        "hosts": results.into_iter().map(|r| r.data).collect::<Vec<_>>(),
+        "hosts": hosts_data,
         "expect_resolved": verified.map(|(key, v, o)| json!({"finding": key, "vantage": v, "outcome": o})),
     });
     let at = now();
-    let text = render_scan(&data, at);
     if let Some(path) = a.get("--html") {
-        write_html_file(path, db, &fleet_html(&text))?;
-        eprintln!("pqc: wrote HTML report to {path}");
+        let opts = FleetReportOptions {
+            profile,
+            max_age,
+            now: at,
+            strict: cx.strict,
+            redact_graph: false,
+            host_filter: (!a.pos.is_empty()).then(|| hosts.iter().map(|h| h.id.clone()).collect()),
+        };
+        write_fleet_html(path, db, &build_fleet_report(&store, policy, &opts)?, &notes)?;
     }
     let human = !a.has("--json") && std::io::stdout().is_terminal();
-    Ok(Ok_ { data, exit, meta: Meta { as_of: Some(at), ..Meta::default() }, text: human.then_some(text) })
+    let text = human.then(|| render_scan(&data, at));
+    Ok(Ok_ { data, exit, meta: Meta { as_of: Some(at), ..Meta::default() }, text })
 }
 
 /// Examine hosts, several at once, saving each one's evidence when all of it
@@ -1568,6 +1628,8 @@ fn visit_hosts(
 
 struct HostResult {
     data: Value,
+    /// As in `data`, each beginning with the host's ID.
+    notes: Vec<String>,
     /// 0, 3 or 4.
     exit: i32,
     unverified_release: bool,
@@ -1654,6 +1716,7 @@ fn settle(cx: &FleetScan, host: &FleetHost, mut visits: Vec<Visit>, store: &mut 
         worst = worst.max(2);
     }
     Ok(HostResult {
+        notes: notes.iter().map(|n| format!("{}: {}", host.id, n.detail)).collect(),
         data: json!({
             "host": host.id, "mode": host.mode, "status": STATUSES[worst], "vantages": vantages,
             "vantage_disagreement": drifts, "notes": notes.iter().map(Note::json).collect::<Vec<_>>(),
@@ -1782,11 +1845,161 @@ fn render_scan(data: &Value, now: i64) -> String {
     o
 }
 
-// ponytail: the text summary as a page, until `fleet scan` can render the
-// fleet report.
-fn fleet_html(text: &str) -> String {
-    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    format!("<!DOCTYPE html>\n<html lang=\"en\"><meta charset=\"utf-8\"><title>pqc fleet</title>\n<pre>\n{text}</pre>\n</html>\n")
+fn write_fleet_html(path: &str, db: &Path, r: &FleetReport, notes: &[String]) -> Result<(), Fail> {
+    write_html_file(path, db, &render_fleet_html(r, &HtmlOptions { notes, ..HtmlOptions::default() }))?;
+    eprintln!("pqc: wrote HTML report to {path}");
+    Ok(())
+}
+
+fn fleet_report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--profile", "--max-age", "--strict", "--redact-graph", "--html", "--json"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "fleet report takes no positional arguments"));
+    }
+    let opts = FleetReportOptions {
+        profile: a.profile_or_default()?,
+        max_age: max_age(&a)?,
+        now: now(),
+        strict: a.has("--strict"),
+        redact_graph: a.has("--redact-graph"),
+        host_filter: None,
+    };
+    if let Some(path) = a.get("--html") {
+        check_html_path(path, db)?;
+    }
+    let r = build_fleet_report(&Store::open(db)?, Policy::embedded(), &opts)?;
+    if let Some(path) = a.get("--html") {
+        write_fleet_html(path, db, &r, &[])?;
+    }
+    let human = !a.has("--json") && std::io::stdout().is_terminal();
+    Ok(Ok_ {
+        exit: r.gate.exit,
+        data: serde_json::to_value(&r).expect("serializable"),
+        meta: Meta { as_of: Some(opts.now), ..Meta::default() },
+        text: human.then(|| render_fleet(&r)),
+    })
+}
+
+/// A fleet report as text: how each host is, and what there is to fix.
+fn render_fleet(r: &FleetReport) -> String {
+    use std::fmt::Write;
+    if r.hosts.is_empty() {
+        return "No hosts yet. Add one with `pqc fleet add NAME`.\n".into();
+    }
+    let mut o = String::new();
+    let hosts = plural(r.gate.total_hosts, "host", "hosts");
+    let _ = writeln!(o, "\n{}  (profile {})", bold(&format!("pqc: post-quantum check of {hosts}")), r.profile.as_str());
+
+    let width = r.hosts.iter().map(|h| h.host_id.len()).max().unwrap_or(0).max(4);
+    let heading = format!("{:width$}  {:<11}  {:>6}  {:<15}  {:<11}  {:<8}  SCANNED", "HOST", "STATUS", "TO FIX", "SYSTEM", "SEEN FROM", "RUN AS");
+    let _ = writeln!(o, "\n{}", bold(&heading));
+    for h in &r.hosts {
+        let status = format!("{:<11}", h.status.as_str());
+        let status = if h.status == HostStatus::Pass { status } else { red(&status) };
+        let root = match h.is_root {
+            Some(true) => "root",
+            Some(false) => "non-root",
+            None => "-",
+        };
+        let stale = if h.status == HostStatus::Stale { " — stale" } else { "" };
+        let age = h.age_secs.map_or("never".into(), |s| format!("{}{stale}", ago(s)));
+        let system = h.system().unwrap_or("-".into());
+        let _ = writeln!(o, "{:width$}  {status}  {:>6}  {system:<15}  {:<11}  {root:<8}  {age}", h.host_id, h.actionable_count, h.vantage_label);
+        if let Some(e) = &h.last_error {
+            let _ = writeln!(o, "    last attempt failed: {}", sanitize_path(e));
+        }
+        for g in h.gaps.iter().take(5) {
+            let _ = writeln!(o, "    {}", sanitize_path(g));
+        }
+        if h.gaps.len() > 5 {
+            let _ = writeln!(o, "    …and {} more", h.gaps.len() - 5);
+        }
+    }
+
+    let (accepted, current): (Vec<&FleetIssue>, Vec<&FleetIssue>) = r.issues.iter().partition(|i| i.accepted());
+    let in_section = |s: Section| current.iter().copied().filter(|i| i.section() == s).collect::<Vec<_>>();
+    let sections = SECTIONS.map(|(s, heading, subtitle, _)| (in_section(s), heading, subtitle));
+    for (issues, heading, subtitle) in sections.into_iter().chain([(accepted, "ACCEPTED RISKS", "")]) {
+        if issues.is_empty() {
+            continue;
+        }
+        let _ = writeln!(o, "\n{}", section_heading(heading, subtitle, issues.len()));
+        for i in issues {
+            let lead = i.lead();
+            let on = i.hosts.iter().map(|h| h.host_id.as_str()).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(o, "\n  {}  {}  {}", i.display_id, severity(lead), sanitize_path(&i.title));
+            let _ = writeln!(o, "      On: {on}");
+            let _ = writeln!(o, "      {}", sanitize_path(&lead.summary));
+        }
+    }
+
+    let result = match r.gate.status {
+        GateStatus::Pass => "PASS".to_string(),
+        GateStatus::Fail => red("FAIL"),
+        GateStatus::Partial => "INCOMPLETE (some hosts need a complete, recent scan)".into(),
+    };
+    let (auto, operator) = (in_section(Section::Automatic).len(), in_section(Section::OperatorAction).len());
+    let fixes = plural(auto, "automatic fix", "automatic fixes");
+    let _ = write!(o, "\n{} {result}: {fixes}, {operator} requiring operator action. {hosts}", bold("Result:"));
+    let totals = [(r.gate.failing_hosts, "failing"), (r.gate.stale_hosts, "stale"), (r.gate.incomplete_hosts, "incomplete")];
+    for (n, what) in totals.iter().filter(|(n, _)| *n > 0) {
+        let _ = write!(o, ", {n} {what}");
+    }
+    let _ = writeln!(o, ".");
+    if r.redacted {
+        let _ = writeln!(o, "Key relationships between hosts are left out.");
+    } else if auto + operator > 0 {
+        let _ = writeln!(o, "Steps to fix these, for you or a coding agent: `pqc fleet prompt` (all), or `pqc fleet prompt ID` without the #.");
+    }
+    o
+}
+
+fn fleet_packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--host", "--finding", "--profile"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "fleet packet takes no positional arguments"));
+    }
+    let (name, key) = (a.req("--host")?, a.req("--finding")?);
+    if !pqc_core::valid_hash(key) {
+        return Err(bad_field("--finding", "expected a finding's 64-digit hash"));
+    }
+    let profile = a.profile_or_default()?;
+    let (store, policy) = (Store::open(db)?, Policy::embedded());
+    let host = active_host(&store, name)?;
+    let (finding, m, s) = last_seen(&store, &host, key, profile, policy)?.ok_or_else(|| invalid("FINDING_NOT_FOUND", key))?;
+    let target = s.snapshot.targets.iter().find(|t| t.id == finding.target);
+    let target = target.ok_or_else(|| invalid("TARGET_NOT_FOUND", &finding.target))?;
+    let p = fleet_packet(&finding, &s.snapshot, target, &host.id, host.mode, m.vantage, profile, policy)?;
+    Ok(Ok_ {
+        data: serde_json::to_value(&p).expect("serializable"),
+        exit: 0,
+        meta: Meta { snapshot_id: Some(m.snapshot_id), captured_at: Some(m.captured_at), ..Meta::default() },
+        text: None,
+    })
+}
+
+fn fleet_prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--host", "--auto", "--profile"])?;
+    let opts = FleetReportOptions {
+        profile: a.profile_or_default()?,
+        max_age: DEFAULT_MAX_AGE,
+        now: now(),
+        strict: false,
+        redact_graph: false,
+        host_filter: None,
+    };
+    let r = build_fleet_report(&Store::open(db)?, Policy::embedded(), &opts)?;
+    let text = render_fleet_prompt(&r, &a.pos, a.get("--host"), a.has("--auto")).map_err(|code| {
+        invalid(code, match code {
+            "UNKNOWN_HOST" => "no such host in the fleet",
+            "INVALID_ISSUE" => "an issue ID is at least 4 hexadecimal digits; `pqc fleet report` lists them",
+            "ISSUE_NOT_FOUND" => "no such issue there; `pqc fleet report` lists them",
+            "AMBIGUOUS_ISSUE" => "several issue IDs begin with that; give more digits",
+            "NO_ACTIONABLE_ISSUES" => "nothing to fix under this profile",
+            other => other,
+        })
+    })?;
+    Ok(Ok_ { data: Value::Null, exit: 0, meta: Meta { as_of: Some(opts.now), ..Meta::default() }, text: Some(text) })
 }
 
 fn fleet_import(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -2116,7 +2329,7 @@ mod tests {
         let a_fail = evaluate(&s_fail.snapshot, policy, Profile::ImmediateHybrid);
         let g_fail = disposition(&a_fail, &[], 1_796_250_000, false);
         let r_fail = report(&s_fail.snapshot, &a_fail);
-        let out_fail = render(&r_fail, &g_fail, None, &[], Profile::ImmediateHybrid, &[], id_fail, 1_796_250_000);
+        let out_fail = render(&r_fail, &g_fail, None, &[], Profile::ImmediateHybrid, &["web1".into()], id_fail, 1_796_250_000);
         assert!(out_fail.contains("REQUIRES OPERATOR ACTION (1)"));
         assert!(out_fail.contains("0 automatic fixes, 1 requiring operator action"));
         assert!(out_fail.contains("AGENT PROMPT"));
@@ -2148,7 +2361,7 @@ mod tests {
         let a_pass = evaluate(&s_pass.snapshot, policy, Profile::ImmediateHybrid);
         let g_pass = disposition(&a_pass, &[], 1_796_253_600, false);
         let r_pass = report(&s_pass.snapshot, &a_pass);
-        let out_pass = render(&r_pass, &g_pass, None, &[], Profile::ImmediateHybrid, &[], id_pass, 1_796_253_600);
+        let out_pass = render(&r_pass, &g_pass, None, &[], Profile::ImmediateHybrid, &["web1".into()], id_pass, 1_796_253_600);
         assert!(!out_pass.contains("AGENT PROMPT"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2205,7 +2418,7 @@ mod tests {
         let a = evaluate(&s.snapshot, policy, Profile::ImmediateHybrid);
         let g = disposition(&a, &[], 1_796_250_000, false);
         let r = report(&s.snapshot, &a);
-        let rendered = render(&r, &g, None, &[], Profile::ImmediateHybrid, &[], id, 1_796_250_000);
+        let rendered = render(&r, &g, None, &[], Profile::ImmediateHybrid, &["web1".into()], id, 1_796_250_000);
         assert!(rendered.contains("AUTOMATIC FIXES (1)"));
         assert!(rendered.contains("REQUIRES OPERATOR ACTION (1)"));
         assert!(rendered.contains("1 automatic fix, 1 requiring operator action"));
@@ -2535,8 +2748,6 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }
-        let html = fleet_html(&text);
-        assert!(html.contains("take &lt;care&gt;") && !html.contains("<care>"));
 
         let c = |rostered: bool| json!({"name": "web1", "ssh_target": "ops@web1", "source": "ssh_config", "rostered": rostered});
         assert!(render_candidates(&[c(false)]).contains("pqc fleet add web1 ops@web1"));
@@ -2685,6 +2896,44 @@ mod tests {
         assert_eq!((&ok.data["expect_resolved"]["outcome"], ok.exit), (&json!("STALE_VERIFICATION_EVIDENCE"), 4));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn fleet_reports_are_summarized_as_text() {
+        let dir = temp_dir("fleet-text");
+        let db = dir.join("pqc.db");
+        let at = now();
+        cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, at, Some(WEAK))]).unwrap();
+        cli(&db, &["fleet", "import", "--host", "web2", &bundle(&dir, at - 9 * 86400, Some(GOOD))]).unwrap();
+        cli(&db, &["fleet", "add", "nas"]).unwrap();
+        let store = Store::open(&db).unwrap();
+        let opts = FleetReportOptions {
+            profile: Profile::ImmediateHybrid, max_age: DEFAULT_MAX_AGE, now: at, strict: false, redact_graph: false, host_filter: None,
+        };
+        let mut r = build_fleet_report(&store, Policy::embedded(), &opts).unwrap();
+        // Whatever reaches a report is not trusted to have been escaped.
+        r.hosts[0].gaps = (0..7).map(|n| format!("gap {n}\u{1b}[2J")).collect();
+        r.hosts[0].last_error = Some("gone\u{1b}[2J".into());
+        r.issues[0].title.push_str("\u{1b}[2J");
+        let text = render_fleet(&r);
+        let id = &r.issues[0].display_id;
+        for want in [
+            "post-quantum check of 3 hosts", "linux/x86_64", "just now", "9 days ago — stale", "never", "last attempt failed: gone", "gap 4",
+            "…and 2 more", "AUTOMATIC FIXES (1)", id, "SSH server allows weak key exchange", "On: web1", "INCOMPLETE",
+            "1 automatic fix, 0 requiring operator action. 3 hosts, 1 failing, 1 stale, 1 incomplete.", "pqc fleet prompt",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(!text.contains("gap 5") && !text.contains("\u{1b}[2J"), "{text}");
+        let row = |h: &str| text.lines().find(|l| l.starts_with(h)).unwrap().to_string();
+        assert!(row("web1").contains("FAIL") && row("web2").contains("STALE") && row("nas").contains("PARTIAL"));
+
+        r.redacted = true;
+        assert!(render_fleet(&r).contains("left out") && !render_fleet(&r).contains("pqc fleet prompt"));
+        r.issues.clear();
+        r.hosts.clear();
+        assert!(render_fleet(&r).contains("pqc fleet add"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

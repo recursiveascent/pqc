@@ -132,6 +132,14 @@ pub struct SharedKeyJoin {
     pub steps: Vec<String>,
 }
 
+impl SharedKeyJoin {
+    /// Every host that has the key in any form.
+    pub fn host_ids(&self) -> BTreeSet<&String> {
+        let acceptors = self.user_auth_acceptors.iter().chain(&self.user_ca_acceptors).map(|a| &a.host_id);
+        self.confirmed_holders.iter().chain(&self.public_references).chain(acceptors).collect()
+    }
+}
+
 pub fn compute_shared_keys(hosts: &[HostEval], profile: Profile) -> Vec<SharedKeyJoin> {
     #[derive(Default)]
     struct Group<'a> {

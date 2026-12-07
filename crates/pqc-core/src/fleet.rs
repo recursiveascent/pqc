@@ -241,12 +241,16 @@ fn merge(mut issues: Vec<Issue>) -> Issue {
     worst
 }
 
-/// Sort issues, worst first, and assign their display IDs.
-fn arrange(issues: &mut [FleetIssue]) {
+fn worst_first(issues: &mut [FleetIssue]) {
     issues.sort_by(|x, y| {
         let worst = x.accepted().cmp(&y.accepted()).then_with(|| x.lead().order().cmp(&y.lead().order()));
         worst.then_with(|| x.id.cmp(&y.id))
     });
+}
+
+/// Sort issues, worst first, and assign their display IDs.
+fn arrange(issues: &mut [FleetIssue]) {
+    worst_first(issues);
     let ids: Vec<H> = issues.iter().map(|i| i.id.clone()).collect();
     for (i, display_id) in issues.iter_mut().zip(assign_display_ids(&ids)) {
         i.display_id = display_id;
@@ -444,7 +448,7 @@ pub fn evaluate_expect_resolved(
 
 // ---- fleet report ----
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FleetReportOptions {
     pub profile: Profile,
     /// How old evidence may be, in seconds.
@@ -453,6 +457,8 @@ pub struct FleetReportOptions {
     pub strict: bool,
     /// Leave out everything that tells which hosts share or trust a key.
     pub redact_graph: bool,
+    /// Report on only these hosts; `None` for the whole fleet.
+    pub host_filter: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -501,6 +507,15 @@ pub struct HostStatusRow {
     pub last_error: Option<String>,
     /// Why the host's evidence is stale or incomplete.
     pub gaps: Vec<String>,
+}
+
+impl HostStatusRow {
+    /// OS and architecture, such as `linux/x86_64`, if known.
+    pub fn system(&self) -> Option<String> {
+        let name = |v: Result<serde_json::Value, _>| v.ok()?.as_str().map(str::to_string);
+        let (os, arch) = (name(serde_json::to_value(self.os))?, name(serde_json::to_value(self.arch))?);
+        Some(format!("{os}/{arch}"))
+    }
 }
 
 /// Whether the fleet passes. A host may count towards several totals.
@@ -562,6 +577,17 @@ pub fn build_fleet_report(store: &Store, policy: &Policy, opts: &FleetReportOpti
         issues.extend(joins);
     }
     arrange(&mut issues);
+
+    // Only now: whether a key is retired, say, depends on hosts left out, and
+    // display IDs must tell apart all the issues that `fleet prompt` can find.
+    if let Some(only) = &opts.host_filter {
+        hosts.retain(|h| only.contains(&h.eval.host.id));
+        issues.iter_mut().for_each(|i| i.hosts.retain(|h| only.contains(&h.host_id)));
+        issues.retain(|i| !i.hosts.is_empty());
+        worst_first(&mut issues);
+        shared_keys.retain(|j| j.host_ids().iter().any(|h| only.contains(h)));
+        known_hosts_links.retain(|l| only.contains(&l.client_host) || only.contains(&l.server_host));
+    }
 
     let count = |has: fn(&Examined) -> bool| hosts.iter().filter(|h| has(h)).count();
     let (stale_hosts, incomplete_hosts, failing_hosts) = (count(|h| h.stale), count(|h| h.incomplete), count(|h| h.failing));
@@ -882,9 +908,7 @@ fn accept_join(issue: &mut FleetIssue, hosts: &[Examined]) {
 fn shared_key_issue(j: &SharedKeyJoin, hosts: &[Examined]) -> FleetIssue {
     const ROLES: [Role; 4] = [Role::SshClientKey, Role::GitSigningKey, Role::SshUserAuth, Role::SshUserCa];
     let accepts = |list: &[KeyAcceptor], id: &str| list.iter().any(|a| a.host_id == id);
-    let ids: BTreeSet<&String> = (j.confirmed_holders.iter().chain(&j.public_references))
-        .chain(j.user_auth_acceptors.iter().chain(&j.user_ca_acceptors).map(|a| &a.host_id))
-        .collect();
+    let ids = j.host_ids();
     let what = if j.user_auth_acceptors.is_empty() && !j.user_ca_acceptors.is_empty() { "user CA key" } else { "key" };
     let title = format!("Weak SSH {what} shared by {}", plural(ids.len(), "host", "hosts"));
     let on = |id: &String| {

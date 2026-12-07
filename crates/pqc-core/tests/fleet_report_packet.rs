@@ -136,7 +136,7 @@ impl Fleet {
 }
 
 fn opts() -> FleetReportOptions {
-    FleetReportOptions { profile: P, max_age: WEEK, now: NOW, strict: false, redact_graph: false }
+    FleetReportOptions { profile: P, max_age: WEEK, now: NOW, strict: false, redact_graph: false, host_filter: None }
 }
 
 fn facts(name: &str) -> HostFacts {
@@ -648,8 +648,8 @@ fn unverified_pins_are_shown_but_are_not_work() {
     assert!(html(&r).contains("no probe has confirmed it"));
 }
 
-#[test]
-fn retired_pins_are_work_for_the_client() {
+/// laptop pins a host key that web1 has replaced.
+fn retired() -> (Fleet, H) {
     let (old, new) = (sha256_hex(b"old"), sha256_hex(b"new"));
     let mut f = Fleet::with(&[("laptop", HostMode::Local), ("web1", HostMode::Ssh)]);
     let mut ev = probed("web1", GOOD_KEX);
@@ -664,12 +664,65 @@ fn retired_pins_are_work_for_the_client() {
     let mut ev = Evidence::default();
     file(&mut ev, "laptop", "/root/.ssh/known_hosts:1", Role::SshKnownHost, ED25519, &old, Binding::Accepted);
     f.scan("laptop", ev);
+    (f, old)
+}
 
+#[test]
+fn retired_pins_are_work_for_the_client() {
+    let (f, old) = retired();
     let r = f.report();
     let i = r.issues.iter().find(|i| i.id == hash("pqc/fleet-issue/v1", &("known-hosts-retired", &old))).expect("retired pin");
     assert_eq!((hosts(i), i.section()), (vec!["laptop"], Section::OperatorAction));
     assert!(i.lead().fix[0].contains("BEFORE removing"), "{:?}", i.lead().fix);
     assert!(f.redacted().issues.iter().all(|r| r.id != i.id));
+}
+
+// ---- some of the hosts ----
+
+#[test]
+fn a_report_can_be_on_some_hosts() {
+    let (mut f, k) = related();
+    f.add("nas", HostMode::Ssh);
+    let on = |ids: &[&str]| f.report_with(FleetReportOptions { host_filter: Some(ids.iter().map(|s| s.to_string()).collect()), ..opts() });
+    let full = f.report();
+    assert_gate(&full, GateStatus::Partial, 4);
+
+    // Judged without the host that was never scanned.
+    let r = on(&["web1"]);
+    assert_gate(&r, GateStatus::Fail, 3);
+    assert_eq!((r.gate.total_hosts, r.hosts.len()), (1, 1));
+    assert_eq!(r.hosts[0], *row(&full, "web1"));
+    assert!(r.issues.iter().all(|i| hosts(i) == ["web1"]));
+    // All of its issues, under the IDs that they have in the whole fleet.
+    let ids = |r: &FleetReport| -> BTreeSet<_> {
+        r.issues.iter().filter(|i| hosts(i).contains(&"web1")).map(|i| (i.id.clone(), i.display_id.clone())).collect()
+    };
+    assert_eq!(ids(&r), ids(&full));
+    // Keys are shared with hosts that are left out.
+    assert_eq!(r.shared_keys, full.shared_keys);
+    assert!(r.known_hosts_links.iter().all(|l| l.server_host == "web1" && l.fingerprint == k.host));
+    assert_eq!(r.known_hosts_links.len(), 1);
+    let page = html(&r);
+    assert!(page.contains("pqc fleet report: 1 host<") && page.contains("sec-shared-keys"));
+
+    assert_eq!(on(&["web1", "web2", "laptop", "nas"]).issues.len(), full.issues.len());
+    let nas = on(&["nas"]);
+    assert!(nas.issues.is_empty() && nas.shared_keys.is_empty() && nas.known_hosts_links.is_empty());
+    assert_gate(&nas, GateStatus::Partial, 4);
+    assert_gate(&on(&[]), GateStatus::Partial, 4);
+}
+
+#[test]
+fn a_report_on_some_hosts_never_retires_a_key_that_others_use() {
+    let (mut f, old) = retired();
+    let mut ev = probed("web2", GOOD_KEX);
+    f.add("web2", HostMode::Ssh);
+    prove(&mut ev, "web2", ED25519, &old);
+    f.commit("web2", Vantage::Probe, NOW, ev);
+    let only = Some(vec!["laptop".to_string(), "web1".to_string()]);
+    let r = f.report_with(FleetReportOptions { host_filter: only, ..opts() });
+    assert!(titled(&r, "Retired").is_empty());
+    assert!(r.known_hosts_links.iter().all(|l| l.status == KnownHostStatus::ActiveConfirmed), "{:?}", r.known_hosts_links);
 }
 
 // ---- redaction ----

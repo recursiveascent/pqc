@@ -835,6 +835,50 @@ fn a_fix_is_verified_where_the_problem_was_seen() {
 }
 
 #[test]
+fn a_packet_says_where_its_finding_was_seen_and_verifies_it_there() {
+    let lab = Lab::new("packet");
+    let kex = Arc::new(Mutex::new("curve25519-sha256"));
+    let port = ssh_server_of(kex.clone());
+    lab.installed("web1");
+    lab.bundle("web1", 2, WEAK);
+    lab.add(&["web1"]);
+    lab.ssh_g("web1", port);
+    let endpoint = format!("ssh://127.0.0.1:{port}");
+    lab.add(&["air", "--import", "--endpoint", &endpoint]);
+    lab.import("air", 100, 2, WEAK);
+    let (exit, data) = lab.scan(&[]);
+    assert_eq!(exit, 3, "{data}");
+
+    let packet = |host: usize, name: &str, v: &str| {
+        let key = vantage(&data["hosts"][host], v)["gate"]["open"][0].as_str().unwrap();
+        let o = lab.run(&["fleet", "packet", "--host", name, "--finding", key]);
+        let p = body(&o);
+        assert_eq!((code(&o), &p["meta"]["snapshot_id"]), (0, &vantage(&data["hosts"][host], v)["snapshot_id"]), "{o:?}");
+        let t = &p["data"]["target"];
+        assert_eq!((&t["fleet_host"], &t["vantage"]), (&json!(name), &json!(v)), "{p}");
+        let argv: Vec<String> = serde_json::from_value(p["data"]["verify_argv"].clone()).unwrap();
+        (argv, key.to_string())
+    };
+    let is = |got: &(Vec<String>, String), want: &[&str]| {
+        let tail = ["--profile", "IMMEDIATE_HYBRID", "--expect-resolved", &got.1];
+        assert_eq!(got.0, [&["pqc", "fleet"], want, &tail[..]].concat());
+    };
+    let (air, web1) = (packet(0, "air", "probe"), packet(1, "web1", "probe"));
+    is(&air, &["scan", "air", "--probe-only"]);
+    is(&web1, &["scan", "web1", "--probe-only"]);
+    is(&packet(1, "web1", "local"), &["scan", "web1"]);
+    assert_eq!(packet(0, "air", "local").0[..5], ["pqc", "fleet", "import", "--host", "air"]);
+
+    // Each, run as it is, tells whether the problem is fixed.
+    let verify = |(argv, _): &(Vec<String>, String)| code(&lab.run(&argv[1..].iter().map(String::as_str).collect::<Vec<_>>()));
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!((verify(&air), verify(&web1)), (3, 3));
+    *kex.lock().unwrap() = "mlkem768x25519-sha256";
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!((verify(&air), verify(&web1)), (0, 0));
+}
+
+#[test]
 fn the_local_machine_joins_the_fleet() {
     let lab = Lab::new("local");
     let name = pqc_core::capture_hostname();
@@ -911,7 +955,24 @@ fn a_scan_can_write_html() {
     let out = lab.path("fleet.html");
     assert_eq!(lab.scan(&["--no-probe", "--html", out.to_str().unwrap()]).0, 0);
     let html = lab.text("fleet.html");
-    assert!(html.starts_with("<!DOCTYPE html>") && html.contains("web1"), "{html}");
+    assert!(html.starts_with("<!DOCTYPE html>") && html.contains("pqc fleet report: 1 host<"), "{html}");
+
+    // Of the whole fleet, or only the hosts named.
+    lab.add(&["web2"]);
+    let scan = |args: &[&str]| {
+        let (exit, _) = lab.scan(&[args, &["--no-probe", "--html", out.to_str().unwrap()]].concat());
+        (exit, lab.text("fleet.html"))
+    };
+    let (exit, html) = scan(&[]);
+    assert!(exit == 4 && html.contains("2 hosts<") && html.contains(">web2<") && html.contains("UNREACHABLE"), "{html}");
+    assert!(!html.contains("left out"), "{html}");
+    let (exit, html) = scan(&["web1"]);
+    assert!(exit == 0 && html.contains("1 host<") && html.contains(">web1<") && !html.contains("web2"), "{html}");
+    let (exit, html) = scan(&["web1", "--profile", "CNSA_2_0_STRICT"]);
+    assert!(exit == 3 && html.contains("CNSA_2_0_STRICT") && !html.contains(">IMMEDIATE_HYBRID<"), "{html}");
+    // With what the operator should know about the scan.
+    let (exit, html) = scan(&["web1", "--sudo"]);
+    assert!(exit == 4 && html.contains("sec-notes") && html.contains("web1: ") && html.contains("NOPASSWD"), "{html}");
     assert_eq!(lab.refused(&["--no-probe", "--html", lab.path("pqc.db").to_str().unwrap()]), "INVALID_OUTPUT_PATH");
 }
 

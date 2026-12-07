@@ -471,7 +471,7 @@ fn write_host_matrix(o: &mut String, hosts: &[HostStatusRow]) {
         let _ = write!(o, "<tr{}><td>", data_hosts([&h.host_id]));
         write_escaped(o, &h.host_id);
         let _ = write!(o, "</td><td><strong class=\"v-{class}\">{}</strong></td><td>{}</td><td>", h.status.as_str(), h.actionable_count);
-        write_escaped(o, &system(h));
+        write_escaped(o, h.system().as_deref().unwrap_or("–"));
         o.push_str("</td><td>");
         write_escaped(o, &h.vantage_label);
         let privilege = match h.is_root {
@@ -490,16 +490,6 @@ fn write_host_matrix(o: &mut String, hosts: &[HostStatusRow]) {
         o.push_str("</td></tr>\n");
     }
     o.push_str("</tbody>\n</table></div>\n</section>\n");
-}
-
-/// A host's OS and architecture.
-fn system(h: &HostStatusRow) -> String {
-    let name = |v: Result<serde_json::Value, _>| v.ok().and_then(|v| v.as_str().map(str::to_string));
-    let (os, arch) = (name(serde_json::to_value(h.os)), name(serde_json::to_value(h.arch)));
-    match (os, arch) {
-        (Some(os), Some(arch)) => format!("{os}/{arch}"),
-        _ => "–".into(),
-    }
 }
 
 fn write_problems(o: &mut String, h: &HostStatusRow) {
