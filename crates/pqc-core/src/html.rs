@@ -36,6 +36,9 @@ type Numbered<'a> = (usize, &'a Issue);
 
 /// Evidence lines shown before the rest fold away.
 const FOUND_VISIBLE: usize = 6;
+const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+const PROFILES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#policy-profiles-and-core-rules");
+const GIT_SHA: Option<&str> = option_env!("PQC_GIT_SHA");
 
 /// Render a standalone HTML5 report for an operator assessment.
 pub fn render_html(
@@ -109,7 +112,13 @@ pub fn render_html(
     }
 
     // Metadata
-    let _ = write!(o, "<p class=\"meta\">Check #{} · {} · {}", opts.snapshot_id, format_utc(opts.captured_at), assessment.profile.as_str());
+    let _ = write!(
+        o,
+        "<p class=\"meta\">Check #{} · {} · <a href=\"{PROFILES_URL}\">{}</a>",
+        opts.snapshot_id,
+        format_utc(opts.captured_at),
+        assessment.profile.as_str()
+    );
     if gate.strict {
         o.push_str(" · strict");
     }
@@ -222,7 +231,18 @@ pub fn render_html(
     o.push_str("</main>\n");
 
     // Footer
-    o.push_str("<footer class=\"no-print\"><span>Made by pqc</span>");
+    let _ = write!(o, "<footer class=\"no-print\"><span>Made by <a href=\"{REPO_URL}\">pqc</a>");
+    if let Some(sha) = GIT_SHA.filter(|s| !s.is_empty()) {
+        let short = sha.get(..7).unwrap_or(sha);
+        o.push_str(" · <a href=\"");
+        write_escaped(&mut o, REPO_URL);
+        o.push_str("/commit/");
+        write_escaped(&mut o, sha);
+        o.push_str("\"><code>");
+        write_escaped(&mut o, short);
+        o.push_str("</code></a>");
+    }
+    o.push_str("</span>");
     o.push_str("<button type=\"button\" class=\"link js-only\" id=\"theme-toggle\">Dark mode</button>");
     o.push_str("<button type=\"button\" class=\"link js-only\" id=\"print\">Print</button></footer>\n");
     o.push_str("<div class=\"vh\" role=\"status\" aria-live=\"polite\" id=\"copy-status\"></div>\n</div>\n<script>\n");
@@ -921,13 +941,18 @@ mod tests {
         );
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("PASS"));
-        assert!(html.contains("IMMEDIATE_HYBRID"));
+        assert!(html.contains(&format!("<a href=\"{PROFILES_URL}\">IMMEDIATE_HYBRID</a>")));
+        assert!(html.contains(&format!("Made by <a href=\"{REPO_URL}\">pqc</a>")));
+        let sha = GIT_SHA.expect("git build stamps PQC_GIT_SHA");
+        assert!(html.contains(&format!("{REPO_URL}/commit/{sha}\"><code>{}</code></a>", &sha[..7])));
         assert!(html.contains("Nothing to fix on this machine"));
         assert!(html.contains("1 check OK"));
         assert!(html.contains("2026-12-02 23:23:34 UTC"));
         assert!(!html.contains("Copy agent prompt"));
-        assert!(!html.contains("https://"));
-        assert!(!html.contains("http://"));
+        // Still self-contained: no external scripts, stylesheets, or images.
+        for asset in ["<script src=", "<link ", "<img ", "url(http"] {
+            assert!(!html.contains(asset), "{asset}");
+        }
     }
 
     #[test]
