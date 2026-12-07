@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1] - 2026-12-07
+
+### Fixed
+- **Scope and file-safety hardening:** Reject symlinked user directories escaping `$HOME`, open walked/OpenVPN files once with bounded descriptor-validated reads, write `ssh -G`/`sshd -T` captures to unique `0600` files, acquire `acquire.lock` before discovery, and block HTML output paths targeting the state SQLite database or its WAL/SHM/journal files.
+- **Collector parsing accuracy:** Distinguish strongSwan RFC 9370 `keN_` hybrid slots from slot-0 alternatives, reject truncated/malformed OpenPGP keys and bound v6 fingerprints, stop spoofed `age1pq1` comments from upgrading classical `AGE-SECRET-KEY-1` keys, and mark only peer certificates chained to the verified TLS leaf as accepted.
+- **Policy, diff, and storage integrity:** Mark unknown SSH client KEX as `Partial`, apply `KEX_P384_FALLBACK` only when the preferred TLS handshake selects a profile-passing ML-KEM group, prevent false `Resolved` diffs on unparseable `.pub` keys or partially covered merged findings, reject reused decision IDs across policy changes, and verify stored coverage and result hashes on reload.
+- **Probe and report robustness:** Enforce a single monotonic handshake deadline across slow reads, cap skipped SSH `IGNORE`/`DEBUG`/`EXT_INFO` packets, eliminate panics on truncated reconnect KEXINIT and oversized SSH strings, prevent `target_id` host collisions, strip URL credentials/paths/queries from host labels, and escape control characters in reported paths.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
@@ -34,5 +42,6 @@
 - Active SSH and TLS handshake probes with fixed safety limits and OS file locking.
 - Immutable SQLite snapshot storage, offline profile evaluation (`IMMEDIATE_HYBRID`, `CNSA_2_0_STRICT`, `STOPGAP_NO_256_ECC`), snapshot diffing, expiring risk decisions, standalone HTML reports, agent prompts, remediation packets, and embedded agent skill.
 
+[0.2.1]: https://github.com/recursiveascent/pqc/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/recursiveascent/pqc/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/recursiveascent/pqc/releases/tag/v0.1.0

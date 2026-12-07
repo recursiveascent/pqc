@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-pqc-core = { version = "0.2.0", path = "../pqc-core" }
+pqc-core = { version = "0.2.1", path = "../pqc-core" }
 serde_json = "1.0.154"
 
 [[bin]]
