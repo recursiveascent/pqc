@@ -1,15 +1,13 @@
 # Changelog
 
-All notable changes to `pqc` are documented in this file.
-
 ## [0.2.0] - 2026-12-07
 
 ### Added
 - **Expanded local collectors and auto-discovery:**
   - **Envoy, PostgreSQL, and Redis TLS configs:** Inspects Envoy YAML (`ecdh_curves`, TLS protocol bounds, certificate chains), PostgreSQL (`ssl_groups` on PG 18+, `ssl_ecdh_curve`, `ssl_min_protocol_version`, `ssl_cert_file`), and Redis (`tls-groups`, `tls-protocols`, `tls-cert-file`).
   - **OpenVPN and strongSwan VPN configs:** Inspects OpenVPN (`.conf`/`.ovpn` `tls-groups`, `ecdh-curve`, `tls-version-min`, `tls-crypt`/`tls-crypt-v2`, `cert`) and strongSwan (`swanctl.conf`/`ipsec.conf` RFC 9370 hybrid ML-KEM proposals and legacy IKEv1).
-  - **Git SSH signing keys:** Inspects `~/.gitconfig` and `~/.config/git/config` when `gpg.format = ssh` and `user.signingkey` are configured, without decrypting private keys.
-  - **OpenPGP / GnuPG / Sequoia keys (RFC 9980):** Pure-Rust reader for public-key packet headers in ASCII-armored blocks, raw OpenPGP v4/v6 keyrings, GnuPG `pubring.kbx`, and Sequoia `pgp.cert.d` stores (classifying classical RSA/ECC/EdDSA alongside RFC 9980 ML-DSA, ML-KEM, and SLH-DSA algorithms).
+  - **Git SSH signing keys:** Inspects `~/.gitconfig` and `~/.config/git/config` when `gpg.format = ssh` and `user.signingkey` are configured.
+  - **OpenPGP / GnuPG / Sequoia keys (RFC 9980):** Reads public-key packet headers in ASCII-armored blocks, raw OpenPGP v4/v6 keyrings, GnuPG `pubring.kbx`, and Sequoia `pgp.cert.d` stores (classifying classical RSA/ECC/EdDSA alongside RFC 9980 ML-DSA, ML-KEM, and SLH-DSA algorithms).
 - **Tailscale PQC version and live peer protocol checks:**
   - Detects running Tailscale `BackendState` and `Version` via `tailscale status --json`, scoring `>= 1.106.3` as `ML-KEM-768 + X25519` (Noise IKhfs) and `< 1.106.3` as actionable `FixNow`.
   - On Tailscale `>= 1.106.4`, inspects live peer `Protocol` fields to catch active peers silently falling back to classical WireGuard (`wg-v1`) instead of `wg-v1-ts-pqh-v1`.
@@ -20,7 +18,7 @@ All notable changes to `pqc` are documented in this file.
 - **HTML report footer and profile links:** Linked the `Made by pqc` footer to the GitHub repository, stamped the build-time git commit SHA (linked to the commit on GitHub), and linked the active policy profile name (`IMMEDIATE_HYBRID`, etc.) to the policy reference table.
 
 ### Changed
-- **Redesigned HTML report:** Rebuilt the standalone HTML report as a scannable operator worklist with domain icons, collapsible issue rows, expandable/printable sections, dark/light mode toggle, copyable fenced command blocks, and a refreshed sanitized sample report (`docs/sample-report.html`).
+- **Redesigned HTML report:** Rebuilt the standalone HTML report as a simplified worklist with domain icons, collapsible issue rows, expandable/printable sections, dark/light mode toggle, copyable fenced command blocks, and a refreshed sanitized sample report (`docs/sample-report.html`).
 - **Updated December 2026 PQC guidance across remediations:**
   - Chrome 164 / Edge **March 15, 2027** ECDSA P-256 CA/intermediate distrust nuance (CA keys hard-blocked; leaf keys strongly recommended to rotate) and Let's Encrypt **Feb 2027** Merkle Tree Certificates vs. private PKI ML-DSA (RFC 9881 / RFC 10073).
   - OpenSSH 10.6 `ssh-mldsa44-ed25519` instructions with current Git-host (GitHub/GitLab/Bitbucket/Codeberg) and stock-distro compatibility caveats.
