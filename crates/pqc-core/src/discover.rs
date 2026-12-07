@@ -93,6 +93,38 @@ fn accounts(root: bool) -> Vec<Account> {
     out
 }
 
+/// Write a capture under a fresh private file name. `create_new` never
+/// follows a symlink and never truncates an existing file, so a planted
+/// `ssh-G.txt` cannot redirect the write and concurrent runs cannot collide.
+fn write_private_capture(state: &Path, prefix: &str, text: &str) -> Option<PathBuf> {
+    for n in 0..100 {
+        let path = state.join(format!("{prefix}-{}-{n}.txt", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => return f.write_all(text.as_bytes()).ok().map(|()| path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether `candidate` resolves inside `home`. Naming a path by its position
+/// under a home directory is not enough: a symlinked `~/.ssh` -> `/etc` would
+/// otherwise pull its target into the scan.
+fn within_home(home: &Path, candidate: &Path) -> bool {
+    let (Ok(home), Ok(candidate)) = (home.canonicalize(), candidate.canonicalize()) else {
+        return false;
+    };
+    candidate.starts_with(&home)
+}
+
 /// Capture the SSH client's effective configuration. The host name is
 /// never resolved or contacted.
 fn effective_ssh(state: &Path) -> Option<PathBuf> {
@@ -100,9 +132,7 @@ fn effective_ssh(state: &Path) -> Option<PathBuf> {
     if !text.lines().any(|l| l.starts_with("kexalgorithms ")) {
         return None;
     }
-    let path = state.join("ssh-G.txt");
-    std::fs::write(&path, &text).ok()?;
-    Some(path)
+    write_private_capture(state, "ssh-G", &text)
 }
 
 fn parse_tailscale_version(raw: &str) -> Option<Vec<u32>> {
@@ -218,8 +248,7 @@ fn effective_sshd(state: &Path) -> Option<(PathBuf, String)> {
     if !out.status.success() || !text.lines().any(|l| l.starts_with("kexalgorithms ")) {
         return None;
     }
-    let path = state.join("sshd-T.txt");
-    std::fs::write(&path, &text).ok()?;
+    let path = write_private_capture(state, "sshd-T", &text)?;
     Some((path, text))
 }
 
@@ -425,6 +454,17 @@ pub fn this_machine(state: &Path) -> Discovery {
     let mut roots: Vec<PathBuf> = vec![];
     let mut git_configs: Vec<PathBuf> = vec![];
     for a in &accounts {
+        let mut skipped_outside_home = |path: &Path| {
+            if path.exists() && !within_home(&a.home, path) {
+                d.notes.push(format!(
+                    "Skipped {}: it is a symlink pointing outside {}'s home directory.",
+                    crate::report::sanitize_path(&path.to_string_lossy()),
+                    a.name
+                ));
+                return true;
+            }
+            false
+        };
         for sub in [
             ".ssh",
             ".config/sops/age",
@@ -434,11 +474,14 @@ pub fn this_machine(state: &Path) -> Discovery {
             ".local/share/pgp.cert.d",
             "Library/Application Support/pgp.cert.d",
         ] {
-            roots.push(a.home.join(sub));
+            let p = a.home.join(sub);
+            if !skipped_outside_home(&p) {
+                roots.push(p);
+            }
         }
         for g in [".gitconfig", ".config/git/config"] {
             let p = a.home.join(g);
-            if p.is_file() {
+            if p.is_file() && !skipped_outside_home(&p) {
                 git_configs.push(p);
             }
         }
@@ -586,15 +629,20 @@ pub fn parse_host(arg: &str) -> Result<(String, Option<u16>), String> {
 }
 
 pub fn target_id(host: &str, port: u16) -> String {
-    let mut id = String::new();
+    let mut prefix = String::new();
     for c in host.chars() {
         let c = if c.is_ascii_alphanumeric() { c } else { '-' };
-        if !(c == '-' && (id.is_empty() || id.ends_with('-'))) {
-            id.push(c);
+        if !(c == '-' && (prefix.is_empty() || prefix.ends_with('-'))) {
+            prefix.push(c);
         }
     }
-    id.truncate(50);
-    format!("{}-{port}", id.trim_end_matches('-'))
+    // `a-b.example` and `a.b.example` normalize alike, so the ID also carries
+    // a hash of the exact host and port: distinct hosts never collapse.
+    let hash = crate::sha256_hex(format!("{host}\0{port}").as_bytes());
+    let port = port.to_string();
+    let room = 63usize.saturating_sub(1 + port.len() + 1 + 8);
+    prefix.truncate(room);
+    format!("{}-{port}-{}", prefix.trim_end_matches('-'), &hash[..8])
 }
 
 /// Targets for a host the operator named. Without a port, SSH on 22 and
@@ -653,8 +701,55 @@ mod tests {
         assert_eq!(parse_host("2001:db8::1").unwrap(), ("2001:db8::1".into(), None));
         assert!(parse_host("*.example.com").is_err());
         assert!(parse_host("example.com:0").is_err());
-        assert_eq!(target_id("edge-01.example.org", 443), "edge-01-example-org-443");
-        assert_eq!(target_id("2001:db8::1", 22), "2001-db8-1-22");
+        let edge = target_id("edge-01.example.org", 443);
+        assert!(edge.starts_with("edge-01-example-org-443-"), "{edge}");
+        let v6 = target_id("2001:db8::1", 22);
+        assert!(v6.starts_with("2001-db8-1-22-"), "{v6}");
+        // Distinct hosts that normalize to the same prefix must not collide.
+        let dashed = target_id("a-b.example", 443);
+        let dotted = target_id("a.b.example", 443);
+        assert_ne!(dashed, dotted);
+        assert!(crate::scope::valid_id(&dashed) && crate::scope::valid_id(&dotted));
+        let long = target_id(&"a".repeat(120), 65535);
+        assert!(crate::scope::valid_id(&long) && long.len() <= 63, "{long}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dirs_outside_home_are_not_authorized() {
+        let base = std::env::temp_dir().join(format!("pqc-discover-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (home, outside) = (base.join("home"), base.join("outside"));
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".gnupg")).unwrap();
+        assert!(within_home(&home, &home.join(".ssh")));
+        assert!(!within_home(&home, &home.join(".gnupg")));
+        assert!(!within_home(&home, &outside));
+        assert!(!within_home(&home, &home.join("absent")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_are_private_unique_and_never_follow_symlinks() {
+        let dir = std::env::temp_dir().join(format!("pqc-discover-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        // Plant symlinks at the names a predictable path would reuse.
+        for n in 0..3 {
+            std::os::unix::fs::symlink(&victim, dir.join(format!("ssh-G-{}-{n}.txt", std::process::id()))).unwrap();
+        }
+        let first = write_private_capture(&dir, "ssh-G", "first").expect("capture written");
+        let second = write_private_capture(&dir, "ssh-G", "second").expect("capture written");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
+        assert!(!std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

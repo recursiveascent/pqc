@@ -419,7 +419,54 @@ fn compute_since_last(
     }
 }
 
-fn write_html_file(path: &str, html: &str) -> Result<(), Fail> {
+fn host_label(arg: &str) -> Result<String, Fail> {
+    let (host, port) = discover::parse_host(arg).map_err(|e| invalid("HOST_UNREACHABLE", e))?;
+    // A URL carries a scheme, which may hold credentials, a path and a query:
+    // only the validated host name (and an explicit port) may be echoed.
+    let explicit = !arg.contains("://") && port.is_some();
+    Ok(match (explicit, port) {
+        (true, Some(port)) => format!("{host}:{port}"),
+        _ => host,
+    })
+}
+
+/// Whether two paths can name the same file: the same canonical path, or on
+/// Unix the same device and inode, which also catches hard links.
+fn aliases(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let parent = p.parent().filter(|q| !q.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(parent.canonicalize().ok()?.join(p.file_name()?))
+    };
+    if let (Some(x), Some(y)) = (canon(a), canon(b))
+        && x == y
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (fs::metadata(a), fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
+}
+
+fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
+    let out = Path::new(path);
+    // Overwriting the database (or a WAL sidecar) would destroy the history
+    // the report was built from.
+    let sidecar = |suffix: &str| {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    if [db.to_path_buf(), sidecar("-wal"), sidecar("-shm"), sidecar("-journal")].iter().any(|p| aliases(out, p)) {
+        return Err(invalid("INVALID_OUTPUT_PATH", "HTML output path must not overwrite the state database"));
+    }
     fs::write(path, html).map_err(|e| Fail {
         code: "STORAGE_ERROR",
         exit: 5,
@@ -456,14 +503,32 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let policy = Policy::embedded();
     let owner = std::env::var("USER").unwrap_or_else(|_| "operator".into());
 
+    // Named hosts are shown and copied only as validated host names.
+    let mut hosts: Vec<(String, String)> = vec![];
+    for arg in &a.pos {
+        let label = host_label(arg)?;
+        if !hosts.iter().any(|(_, l)| *l == label) {
+            hosts.push((arg.clone(), label));
+        }
+    }
+
+    // Probing is serialized per state directory, so take the lock before
+    // discovery and hold it through collection.
+    let _lock = acquire_lock(db)?;
+
     eprintln!("pqc: looking at this machine…");
     let mut disc = discover::this_machine(state_of(db));
-    let mut hosts = a.pos.clone();
-    hosts.dedup();
-    for h in &hosts {
-        eprintln!("pqc: looking up {h}…");
-        for t in discover::named(h, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
-            if !disc.targets.iter().any(|x| x.id == t.id) {
+    for (arg, label) in &hosts {
+        eprintln!("pqc: looking up {label}…");
+        for t in discover::named(arg, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
+            // Distinct host names can normalize to one ID; dedupe on what was
+            // actually probed so a second host is never silently dropped.
+            let seen = t.endpoint.as_ref().is_some_and(|ep| {
+                disc.targets.iter().any(|x| {
+                    x.endpoint.as_ref().is_some_and(|e| e.transport == ep.transport && e.host == ep.host && e.port == ep.port)
+                })
+            });
+            if !seen {
                 disc.targets.push(t);
             }
         }
@@ -472,7 +537,10 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     inv.validate()?;
     let active = inv.targets.iter().any(|t| t.endpoint.is_some());
     let plan = scope::plan(&inv, None, active, &policy.hash)?;
-    let _lock = if active { Some(acquire_lock(db)?) } else { None };
+    let labels: Vec<String> = hosts.iter().map(|(_, l)| l.clone()).collect();
+    let mut checked = vec!["this machine".to_string()];
+    checked.extend(labels.iter().cloned());
+    let checked_label = checked.join(", ");
 
     let ev = collect::run(&inv, &plan, policy, &mut |s| eprintln!("pqc: {s}…"));
     let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), ev);
@@ -488,8 +556,6 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 
     let since_last = compute_since_last(&store, id, &plan.targets, &assessment, policy, profile)?;
     if let Some(html_path) = a.get("--html") {
-        let mut checked = vec!["this machine".to_string()];
-        checked.extend(hosts.iter().cloned());
         let html = render_html(
             &snap,
             &assessment,
@@ -503,7 +569,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
                 since_last: since_last.clone(),
             },
         );
-        write_html_file(html_path, &html)?;
+        write_html_file(html_path, db, &html)?;
         eprintln!("pqc: wrote HTML report to {html_path}");
     }
     let since = since_last.map(|s| {
@@ -515,11 +581,8 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
             "unobserved": s.unobserved,
         })
     });
-    let mut checked = vec!["this machine".to_string()];
-    checked.extend(hosts.iter().cloned());
-    let checked_label = checked.join(", ");
     let agent_prompt = batch_prompt(&rep, profile, Some(id), Some(&checked_label));
-    let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &hosts, id, captured_at));
+    let text = human.then(|| render(&rep, &gate, since.as_ref(), &disc.notes, profile, &labels, id, captured_at));
     Ok(Ok_ {
         exit: gate_exit(gate.status),
         data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment, "agent_prompt": agent_prompt}),
@@ -575,7 +638,7 @@ fn report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         request_id: Some(s.request_id),
     };
     if let Some(path) = a.get("--output") {
-        write_html_file(path, &html)?;
+        write_html_file(path, db, &html)?;
         eprintln!("pqc: wrote HTML report to {path}");
         Ok(Ok_ {
             data: json!({"path": path, "snapshot_id": id, "profile": profile, "gate": gate.status}),
@@ -1227,6 +1290,44 @@ mod tests {
         assert!(res_1.expect("prompt 1 succeeds").text.unwrap().contains("Tailscale"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn html_output_never_overwrites_the_state_database() {
+        let dir = temp_dir("html-db-guard");
+        let db = dir.join("pqc.db");
+        fs::write(&db, "database bytes").unwrap();
+        let wal = dir.join("pqc.db-wal");
+        fs::write(&wal, "wal bytes").unwrap();
+        let link = dir.join("link.html");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        let hard = dir.join("hard.html");
+        fs::hard_link(&db, &hard).unwrap();
+        for path in [&db, &wal, &link, &hard] {
+            let err = write_html_file(&path.to_string_lossy(), &db, "<html></html>").unwrap_err();
+            assert_eq!(err.code, "INVALID_OUTPUT_PATH");
+        }
+        assert_eq!(fs::read_to_string(&db).unwrap(), "database bytes");
+        assert_eq!(fs::read_to_string(&wal).unwrap(), "wal bytes");
+
+        let ok = dir.join("report.html");
+        write_html_file(&ok.to_string_lossy(), &db, "<html></html>").unwrap();
+        assert_eq!(fs::read_to_string(&ok).unwrap(), "<html></html>");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_labels_drop_url_secrets_paths_and_queries() {
+        let label = host_label("https://user:secret@example.org/admin?token=leaked").unwrap();
+        assert_eq!(label, "example.org");
+        for leak in ["secret", "user", "admin", "token", "leaked", "https"] {
+            assert!(!label.contains(leak), "{label} leaks {leak}");
+        }
+        assert_eq!(host_label("Example.COM").unwrap(), "example.com");
+        assert_eq!(host_label("example.com:8443").unwrap(), "example.com:8443");
+        assert_eq!(host_label("ssh://git@example.com/repo").unwrap(), "example.com");
+        assert_eq!(host_label("*.example.com").unwrap_err().code, "HOST_UNREACHABLE");
     }
 
     #[test]
