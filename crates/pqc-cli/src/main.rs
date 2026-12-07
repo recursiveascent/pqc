@@ -391,7 +391,7 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let profile = a.profile_or_default()?;
     let active = a.has("--active");
     let target = a.get("--target");
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let src = a.req("--inventory")?;
     let inv = match src.strip_prefix('@') {
         Some(h) => store.inventory_by_hash(h)?.ok_or_else(|| invalid("INVENTORY_NOT_FOUND", h))?,
@@ -453,18 +453,38 @@ const O_NOFOLLOW: i32 = 0x20000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64")))]
 const O_NOFOLLOW: i32 = 0x8000;
 
-/// Open a lock file, creating it if need be. Run as root against a directory
-/// others can write to, following a planted symlink would let them choose
-/// which file is created, so a symlink is an error.
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// Options to write a file, creating it if need be for this user alone. Run as
+/// root against a directory others can write to, following a planted symlink
+/// would let them choose which file is written, so a symlink is an error.
+fn private_file() -> OpenOptions {
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(O_NOFOLLOW);
     }
-    opts.open(path)
+    opts
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    private_file().read(true).truncate(false).open(path)
+}
+
+/// Why a file could not be written.
+fn unwritable(path: &Path, e: std::io::Error) -> Fail {
+    let why = if path.is_symlink() { "it is a symbolic link; use the path it leads to".into() } else { e.to_string() };
+    let detail = format!("could not write {}: {why}", path.display());
+    Fail { code: "STORAGE_ERROR", exit: 5, retryable: false, field: None, detail }
+}
+
+/// Open the database. SQLite would follow a symlink, and let anyone read a
+/// database it creates, so create it first. (Its own option to refuse symlinks
+/// refuses them in any directory of the path too, such as `/tmp` on macOS.)
+fn open_store(db: &Path) -> Result<Store, Fail> {
+    // Closed again before SQLite opens it: closing it later would drop locks.
+    drop(private_file().read(true).truncate(false).open(db).map_err(|e| unwritable(db, e))?);
+    Ok(Store::open(db)?)
 }
 
 /// Live acquisition is serialized per state directory across processes.
@@ -561,19 +581,16 @@ fn check_html_path(path: &str, db: &Path) -> Result<(), Fail> {
 
 fn write_html_file(path: &str, db: &Path, html: &str) -> Result<(), Fail> {
     check_html_path(path, db)?;
-    fs::write(path, html).map_err(|e| Fail {
-        code: "STORAGE_ERROR",
-        exit: 5,
-        retryable: false,
-        field: None,
-        detail: format!("could not write {path}: {e}"),
-    })
+    use std::io::Write;
+    let path = Path::new(path);
+    let file = private_file().truncate(true).open(path);
+    file.and_then(|mut f| f.write_all(html.as_bytes())).map_err(|e| unwritable(path, e))
 }
 
 fn target_labels(snapshot: &Snapshot) -> Vec<String> {
     let mut labels = vec![];
     for t in &snapshot.targets {
-        let lbl = if discover::is_legacy_local(&t.id) {
+        let lbl = if discover::is_legacy_local(&t.id) && (t.endpoint.is_none() || discover::is_own_listener(t)) {
             "this machine".to_string()
         } else if discover::is_own_listener(t) {
             // `<host>--<transport>-<port>-<tag>`: the host it belongs to.
@@ -643,7 +660,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let request_id = format!("check-{t}-{}", std::process::id());
     let request_hash = hash("pqc/request/v1", &("check", &inv, profile));
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let id = store.commit_scan(&request_id, &request_hash, captured_at, &inv, &plan, &snap, &assessment)?;
     let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, captured_at, a.has("--strict"));
     let rep = report(&snap, &assessment);
@@ -727,7 +744,7 @@ fn report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let profile = a.profile_or_default()?;
     let strict = a.has("--strict");
     let at = as_of(&a)?;
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
     let id = match a.get("--snapshot") {
         Some(_) => a.int("--snapshot")?,
         None => store
@@ -782,7 +799,7 @@ fn prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Err(invalid("INVALID_REQUEST", "--auto cannot be combined with explicit issue numbers"));
     }
     let profile = a.profile_or_default()?;
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
     let id = match a.get("--snapshot") {
         Some(_) => a.int("--snapshot")?,
         None => store
@@ -976,7 +993,7 @@ fn render(r: &Report, gate: &Gate, since: Option<&Value>, notes: &[String], prof
 fn evaluate_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--snapshot", "--profile", "--strict"])?;
     let (id, profile) = (a.int("--snapshot")?, a.profile("--profile")?);
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let s = store.snapshot(id)?;
     store.save_assessment(id, &evaluate(&s.snapshot, Policy::embedded(), profile))?;
     scan_result(&store, id, profile, now(), a.has("--strict")).map(|mut r| {
@@ -994,7 +1011,7 @@ fn as_of(a: &Args) -> Result<i64, Fail> {
 
 fn show(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--as-of", "--strict"])?;
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
     let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let num = |s: &str| s.parse::<i64>().map_err(|_| invalid("USAGE", "snapshot id must be an integer"));
     let (data, meta) = match pos.as_slice() {
@@ -1028,7 +1045,7 @@ fn diff_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Err(bad_field("--vantage", "--vantage needs --host"));
     }
     let profile = a.profile("--profile")?;
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
     // Both sides are re-evaluated under the current bundle so posture
     // comparisons never mix policy semantics.
     let (from, _) = assess(&store, a.int("--from")?, profile)?;
@@ -1046,7 +1063,7 @@ fn host_diff_cmd(db: &Path, a: &Args, host: &str) -> Result<Ok_, Fail> {
         (false, false) => (None, None),
         _ => (Some(a.int("--from")?), Some(a.int("--to")?)),
     };
-    let d = host_diff(&Store::open(db)?, host, vantage, from, to, profile, Policy::embedded())?;
+    let d = host_diff(&open_store(db)?, host, vantage, from, to, profile, Policy::embedded())?;
     Ok(Ok_ { data: serde_json::to_value(&d).expect("serializable"), exit: 0, meta: Meta::default(), text: None })
 }
 
@@ -1054,7 +1071,7 @@ fn decision(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--input"])?;
     let bytes = fs::read(a.req("--input")?).map_err(|e| bad_field("--input", e.to_string()))?;
     let input: DecisionInput = serde_json::from_slice(&bytes).map_err(|e| bad_field("--input", e.to_string()))?;
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let d = store.record_decision(&input, &Policy::embedded().hash)?;
     Ok(Ok_ { data: serde_json::to_value(&d).expect("serializable"), exit: 0, meta: Meta::default(), text: None })
 }
@@ -1063,7 +1080,12 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--snapshot", "--profile", "--target", "--finding"])?;
     let (id, profile) = (a.int("--snapshot")?, a.profile("--profile")?);
     let (target_id, key) = (a.req("--target")?, a.req("--finding")?);
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
+    // Its instructions and verification would be for this machine.
+    if let Some(m) = store.host_snapshot_meta(id)? {
+        let detail = format!("that snapshot is of a fleet host; use `pqc fleet packet --host {} --finding {key}`", m.host_id);
+        return Err(invalid("INVALID_REQUEST", detail));
+    }
     let (assessment, s) = assess(&store, id, profile)?;
     let finding = assessment
         .findings
@@ -1159,7 +1181,7 @@ fn fleet_add(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     if mode == HostMode::ProbeOnly && probe_endpoints.is_empty() {
         return Err(bad_field("--endpoint", "--probe-only needs an --endpoint to probe"));
     }
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let created = store.get_fleet_host(&name)?.is_none();
     store.upsert_fleet_host(&FleetHost {
         id: name.clone(),
@@ -1177,7 +1199,7 @@ fn fleet_add(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 fn fleet_remove(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &[])?;
     let [name] = a.pos.as_slice() else { return Err(invalid("USAGE", "fleet remove NAME")) };
-    Store::open(db)?.deactivate_fleet_host(name)?;
+    open_store(db)?.deactivate_fleet_host(name)?;
     Ok(Ok_ { data: json!({"host": name, "active": false}), exit: 0, meta: Meta::default(), text: None })
 }
 
@@ -1186,7 +1208,7 @@ fn fleet_list(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     if !a.pos.is_empty() {
         return Err(invalid("USAGE", "fleet list takes no positional arguments"));
     }
-    let store = Store::open(db)?;
+    let store = open_store(db)?;
     let mut hosts = vec![];
     for h in store.list_fleet_hosts(a.has("--all"))? {
         let attempts = store.host_attempts(&h.id)?;
@@ -1267,7 +1289,7 @@ fn fleet_discover(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Err(invalid("USAGE", "fleet discover takes no positional arguments"));
     }
     // Opening a database creates it.
-    let roster = if db.exists() { Store::open(db)?.list_fleet_hosts(true)? } else { vec![] };
+    let roster = if db.exists() { open_store(db)?.list_fleet_hosts(true)? } else { vec![] };
     // A removed host keeps its name, and its history.
     let mut taken: BTreeSet<String> = roster.iter().map(|h| h.id.clone()).collect();
     let candidates: Vec<Value> = fleet_ssh::discover_candidates()
@@ -1482,7 +1504,7 @@ fn fleet_scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         check_html_path(path, db)?;
     }
 
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     let hosts = scan_hosts(&mut store, &a)?;
     if expect.is_some() && (hosts.len() != 1 || a.pos.is_empty()) {
         return Err(bad_field("--expect-resolved", "name the one host to verify"));
@@ -1867,7 +1889,7 @@ fn fleet_report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     if let Some(path) = a.get("--html") {
         check_html_path(path, db)?;
     }
-    let r = build_fleet_report(&Store::open(db)?, Policy::embedded(), &opts)?;
+    let r = build_fleet_report(&open_store(db)?, Policy::embedded(), &opts)?;
     if let Some(path) = a.get("--html") {
         write_fleet_html(path, db, &r, &[])?;
     }
@@ -1964,7 +1986,7 @@ fn fleet_packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Err(bad_field("--finding", "expected a finding's 64-digit hash"));
     }
     let profile = a.profile_or_default()?;
-    let (store, policy) = (Store::open(db)?, Policy::embedded());
+    let (store, policy) = (open_store(db)?, Policy::embedded());
     let host = active_host(&store, name)?;
     let (finding, m, s) = last_seen(&store, &host, key, profile, policy)?.ok_or_else(|| invalid("FINDING_NOT_FOUND", key))?;
     let target = s.snapshot.targets.iter().find(|t| t.id == finding.target);
@@ -1988,7 +2010,7 @@ fn fleet_prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         redact_graph: false,
         host_filter: None,
     };
-    let r = build_fleet_report(&Store::open(db)?, Policy::embedded(), &opts)?;
+    let r = build_fleet_report(&open_store(db)?, Policy::embedded(), &opts)?;
     let text = render_fleet_prompt(&r, &a.pos, a.get("--host"), a.has("--auto")).map_err(|code| {
         invalid(code, match code {
             "UNKNOWN_HOST" => "no such host in the fleet",
@@ -2020,8 +2042,13 @@ fn fleet_import(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         eprintln!("pqc: note: importing as {host} a bundle from a machine that calls itself {}", m.host_facts.hostname);
     }
 
-    let mut store = Store::open(db)?;
+    let mut store = open_store(db)?;
     match store.get_fleet_host(host)? {
+        // This machine's results must not be another's.
+        Some(h) if h.active && h.mode == HostMode::Local && m.host_facts.hostname != host => {
+            let detail = format!("{host} is this machine, and the bundle is from one that calls itself {}", m.host_facts.hostname);
+            return Err(invalid("HOST_MISMATCH", detail));
+        }
         Some(h) if h.active => {}
         Some(_) => return Err(invalid("UNKNOWN_HOST", format!("{host} was removed from the fleet; add it again first"))),
         None => store.upsert_fleet_host(&FleetHost {
@@ -2476,6 +2503,68 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn databases_and_reports_are_private_and_never_written_through_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = temp_dir("private-files");
+        let (db, page) = (dir.join("pqc.db"), dir.join("fleet.html"));
+        let html = |db: &Path| cli(db, &["fleet", "report", "--html", page.to_str().unwrap()]);
+        cli(&db, &["fleet", "add", "web1"]).unwrap();
+        html(&db).unwrap();
+        // While it is open, so that it has its other files.
+        let store = open_store(&db).unwrap();
+        store.list_fleet_hosts(true).unwrap();
+        for name in ["pqc.db", "pqc.db-wal", "pqc.db-shm", "fleet.html"] {
+            assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+        }
+        drop(store);
+
+        // A report replaces all of a longer file.
+        fs::write(&page, "x".repeat(1 << 20)).unwrap();
+        html(&db).unwrap();
+        let text = fs::read_to_string(&page).unwrap();
+        assert!(text.ends_with("</html>\n") || text.ends_with("</html>"), "{}", &text[text.len() - 20..]);
+
+        // To a file that exists, and to one that would be created.
+        let (victim, absent) = (dir.join("victim"), dir.join("absent"));
+        let bundle = bundle(&dir, now(), Some(GOOD));
+        for target in [&victim, &absent] {
+            fs::write(&victim, "").unwrap();
+            fs::remove_file(&page).unwrap();
+            symlink(target, &page).unwrap();
+            let e = html(&db).err().unwrap();
+            assert_eq!((e.code, e.exit), ("STORAGE_ERROR", 5));
+            assert!(e.detail.contains("symbolic link"), "{}", e.detail);
+
+            // SQLite would make an empty file a database.
+            let link = dir.join("link.db");
+            symlink(target, &link).unwrap();
+            let commands: [&[&str]; 14] = [
+                &["scan", "--inventory", "@x"], &["report"], &["prompt"], &["evaluate", "--snapshot", "1", "--profile", "IMMEDIATE_HYBRID"],
+                &["show", "history"], &["diff", "--from", "1", "--to", "2", "--profile", "IMMEDIATE_HYBRID"], &["diff", "--host", "web1"],
+                &["packet", "--snapshot", "1", "--profile", "IMMEDIATE_HYBRID", "--target", "x", "--finding", "x"],
+                &["fleet", "add", "web1"], &["fleet", "remove", "web1"], &["fleet", "list"], &["fleet", "scan"], &["fleet", "report"],
+                &["fleet", "import", "--host", "web1", &bundle],
+            ];
+            for args in commands {
+                assert_eq!(fails(&link, args), ("STORAGE_ERROR", 5), "{args:?}");
+            }
+            fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "");
+        assert!(!absent.exists());
+
+        // Only the file itself must not be a link.
+        symlink(&dir, dir.join("sub")).unwrap();
+        cli(&dir.join("sub/pqc.db"), &["fleet", "list"]).unwrap();
+        // Discovery needs no database, so it makes none.
+        cli(&absent, &["fleet", "discover"]).unwrap();
+        assert!(!absent.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn target_labels_name_each_machine_once() {
         let labels = |local: &str, listener: &str| {
@@ -2494,6 +2583,13 @@ mod tests {
         assert_eq!(labels("web1", &listener), ["web1", "example.org"]);
         // Snapshots saved before hostnames identified machines.
         assert_eq!(labels("this-machine", "this-machine-ssh-22"), ["this machine", "example.org"]);
+
+        // A host that is only named so.
+        let mut named = scope::Target { id: "this-machine-example-org-22".into(), owner: "o".into(), modes: vec![], local: None, endpoint: None };
+        named.endpoint = Some(scope::Endpoint {
+            transport: scope::Transport::Ssh, host: "this-machine.example.org".into(), port: 22, allowed_ips: vec![], sni: None,
+        });
+        assert_eq!(target_labels(&Snapshot::seal("s".into(), "p".into(), vec![named], Evidence::default())), ["this-machine.example.org"]);
     }
 
     #[test]
@@ -2845,6 +2941,42 @@ mod tests {
         assert!(Store::open(&db).unwrap().list_fleet_hosts(true).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn another_machines_bundle_is_never_this_machines() {
+        let dir = temp_dir("fleet-import-local");
+        let db = dir.join("pqc.db");
+        // It is from `web1`.
+        let b = bundle(&dir, now(), Some(WEAK));
+        cli(&db, &["fleet", "add", "laptop", "--local"]).unwrap();
+        assert_eq!(fails(&db, &["fleet", "import", "--host", "laptop", &b]), ("HOST_MISMATCH", 2));
+        assert!(Store::open(&db).unwrap().history().unwrap().is_empty());
+        cli(&db, &["fleet", "add", "web1", "--local"]).unwrap();
+        cli(&db, &["fleet", "import", "--host", "web1", &b]).unwrap();
+        // Other hosts may be named whatever the operator likes.
+        cli(&db, &["fleet", "import", "--host", "edge", &b]).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packets_for_fleet_hosts_come_only_from_fleet_packet() {
+        let dir = temp_dir("fleet-legacy-packet");
+        let db = dir.join("pqc.db");
+        let ok = cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, now(), Some(WEAK))]).unwrap();
+        let key = ok.data["gate"]["open"][0].as_str().unwrap();
+        let id = ok.meta.snapshot_id.unwrap().to_string();
+        let args = ["packet", "--snapshot", &id, "--profile", "IMMEDIATE_HYBRID", "--target", "web1", "--finding", key];
+        let e = cli(&db, &args).err().unwrap();
+        assert_eq!((e.code, e.exit), ("INVALID_REQUEST", 2));
+        assert!(e.detail.contains(&format!("pqc fleet packet --host web1 --finding {key}")), "{}", e.detail);
+        assert_eq!(cli(&db, &["fleet", "packet", "--host", "web1", "--finding", key]).unwrap().exit, 0);
+
+        // Snapshots of no fleet host are as before.
+        let id = seed_scan(&mut Store::open(&db).unwrap(), "mine").to_string();
+        let args = ["packet", "--snapshot", &id, "--profile", "IMMEDIATE_HYBRID", "--target", "mine", "--finding", key];
+        assert_eq!(fails(&db, &args), ("FINDING_NOT_FOUND", 2));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A standalone scan of `target`, with nothing found.

@@ -44,6 +44,7 @@ pub struct Packet {
 #[serde(deny_unknown_fields)]
 pub struct PacketTarget {
     pub id: String,
+    /// Where it was probed. Fleet packets from the local vantage have none.
     pub host: Option<String>,
     pub port: Option<u16>,
     /// The rostered host, in fleet packets.
@@ -179,6 +180,11 @@ pub fn fleet_packet(
     let verify_argv = argv.iter().map(|a| a.to_string()).collect();
     let mut p = render(finding, &evidence, snapshot, target, profile, verify_argv)?;
     p.v = 2;
+    if vantage == Vantage::Local {
+        // The host's word for where it listens: an address there may be this
+        // machine's here, or any other's.
+        p.target.host = None;
+    }
     p.target.fleet_host = Some(host_id.to_string());
     p.target.vantage = Some(vantage);
     Ok(p)

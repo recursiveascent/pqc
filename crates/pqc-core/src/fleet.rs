@@ -832,6 +832,8 @@ fn strip_fingerprints(s: &str) -> String {
 fn redact_issue(i: &mut Issue) {
     let lines = i.details.iter_mut().chain(&mut i.fix).chain(&mut i.caution);
     lines.chain([&mut i.title, &mut i.summary]).for_each(|s| *s = strip_fingerprints(s));
+    // Made from fingerprints, so anyone with a public key can tell if it is here.
+    i.findings.clear();
 }
 
 fn redact_row(row: &mut HostStatusRow) {
@@ -1076,6 +1078,7 @@ fn write_prompt(report: &FleetReport, selected: &[(&FleetIssue, Vec<&HostIssue>)
     let _ = writeln!(o, "\nSafety rules:");
     let _ = writeln!(o, "- Work on one host at a time: fix and verify it before changing the next.");
     report::write_safety_rules(&mut o, !operator.is_empty());
+    let _ = writeln!(o, "- Unusual characters in file paths are percent-escaped: `%20` is a space.");
     let _ = writeln!(o, "\nVerification:");
     for h in &report.hosts {
         let id = &h.host_id;

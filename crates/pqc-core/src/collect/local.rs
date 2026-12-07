@@ -24,6 +24,9 @@ const SSHD_T_LOCATOR: &str = "sshd://effective-config";
 /// Logical location of `ssh -G` settings held in the inventory itself.
 const SSH_G_LOCATOR: &str = "ssh://effective-client-config";
 
+/// Logical location of keys that sshd gets from a command.
+pub(crate) const KEYS_COMMAND_LOCATOR: &str = "sshd AuthorizedKeysCommand";
+
 /// The `sshd -T` settings discovery and `sshd_t` use.
 pub(crate) const SSHD_T_SETTINGS: &[&str] = &[
     "port",
@@ -762,7 +765,7 @@ fn sshd_t_text(c: &mut Ctx, ctx: &H, loc: &str, text: &str) {
             "hostkey" => host_keys.push(PathBuf::from(v.trim())),
             "trustedusercakeys" if v.trim() != "none" => user_ca(c, Path::new(v.trim())),
             "authorizedkeyscommand" if v.trim() != "none" => {
-                c.ev.cover(c.target, ctx, "sshd AuthorizedKeysCommand", Check::FileRead, true, false, Reason::DynamicSource)
+                c.ev.cover(c.target, ctx, KEYS_COMMAND_LOCATOR, Check::FileRead, true, false, Reason::DynamicSource)
             }
             _ => {}
         }

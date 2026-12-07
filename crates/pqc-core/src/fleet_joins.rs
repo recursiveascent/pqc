@@ -1,7 +1,8 @@
 //! Joins between hosts' evidence: user keys that several hosts share, and
 //! known_hosts pins of other fleet hosts' keys.
 
-use crate::evidence::{Binding, Check, Coverage, Facts, HostFacts, KeyMaterial, Observation, Role, Snapshot, context};
+use crate::bundle::is_context_of;
+use crate::evidence::{Binding, Check, Coverage, Facts, HostFacts, KeyMaterial, Observation, Role, Snapshot};
 use crate::fleet::{FleetHost, HostMode, HostSnapshotMeta, Vantage};
 use crate::policy::{Policy, blocks, refine};
 use crate::report::ssh_fingerprint;
@@ -506,7 +507,7 @@ impl CurrentKeys {
         let (local, probe) = (h.local.as_ref()?, h.probe.as_ref()?);
         let sound = |e: &HostEvidence| now.saturating_sub(e.captured_at) <= max_age && !e.snapshot.partial();
         let read_sshd_config = |c: &Coverage| {
-            c.check == Check::FileRead && c.complete && c.context == context("sshd-t", &[&c.locator])
+            c.check == Check::FileRead && c.complete && is_context_of(&c.context, "sshd-t", &c.locator)
         };
         let configured = |k: Key| k.binding == Binding::Configured;
         if h.host.mode == HostMode::ProbeOnly

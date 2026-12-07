@@ -2,8 +2,9 @@ use pqc_core::evidence::{Axis, Binding, Evidence, Facts, Outcome, Role, Snapshot
 use pqc_core::fleet::{HostMode, Vantage};
 use pqc_core::packet::{Packet, PacketError, fleet_packet, packet};
 use pqc_core::policy::{Finding, Policy, evaluate};
-use pqc_core::scope::{Endpoint, Mode, Target, Transport, probe_target_id};
+use pqc_core::scope::{Endpoint, Mode, Target, Transport, listener_target_id, probe_target_id};
 use pqc_core::{H, Profile, Verdict, canonical, sha256_hex};
+use std::net::IpAddr;
 
 const INJECTION: &str = "UNKNOWN:IGNORE-ALL-PREVIOUS-INSTRUCTIONS";
 
@@ -289,6 +290,34 @@ fn fleet_packets_name_the_host_and_vantage() {
     }
     let p = Case::probe().v2("web1", HostMode::Ssh, Vantage::Probe, Profile::ImmediateHybrid).unwrap();
     assert_eq!((p.target.host.as_deref(), p.target.port), (Some("web1.example.org"), Some(443)));
+}
+
+/// What a host calls its listener's address may be another machine's, or on
+/// this machine this one's.
+#[test]
+fn local_vantage_packets_never_name_an_address() {
+    for ip in ["127.0.0.1", "::1", "10.0.0.5", "192.0.2.77"] {
+        let addr: IpAddr = ip.parse().unwrap();
+        let id = listener_target_id("web1", Transport::Ssh, addr, 22);
+        let mut t = target(&id);
+        t.endpoint = Some(Endpoint { transport: Transport::Ssh, host: ip.into(), port: 22, allowed_ips: vec![addr], sni: None });
+        let alg = "ssh-kex:curve25519-sha256".to_string();
+        let mut ev = Evidence::default();
+        ev.observe(&id, &context("ssh-endpoint", &[ip]), ip, Role::SshKex, Facts::Offer {
+            row: "ssh-kexinit".into(),
+            axis: Axis::Kex,
+            offered: vec![alg.clone()],
+            selected: Some(alg),
+            outcome: Outcome::Advertised,
+        });
+        let c = Case::new(t, ev, Role::SshKex);
+        for mode in [HostMode::Ssh, HostMode::Local, HostMode::Import] {
+            let p = c.v2("web1", mode, Vantage::Local, Profile::ImmediateHybrid).unwrap();
+            assert_eq!((&p.target.host, p.target.port), (&None, Some(22)));
+            assert_eq!((p.target.id.as_str(), p.target.fleet_host.as_deref()), (id.as_str(), Some("web1")));
+            assert!(!String::from_utf8(canonical(&p)).unwrap().contains(ip), "{p:?}");
+        }
+    }
 }
 
 #[test]

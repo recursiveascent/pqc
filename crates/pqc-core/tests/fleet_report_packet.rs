@@ -757,6 +757,11 @@ fn redaction_removes_every_cross_host_relationship() {
         }
     }
 
+    // Finding keys are made from fingerprints.
+    let findings = |r: &FleetReport| r.issues.iter().flat_map(|i| &i.hosts).map(|h| h.issue.findings.len()).sum::<usize>();
+    assert!(findings(&full) > 0);
+    assert_eq!(findings(&cut), 0);
+
     // Key issues name one host each, in every field.
     let all = ["laptop", "web1", "web2"];
     for title in ["SSH server uses weak host keys", "TLS certificate chain", "authorized_keys", "weak root certificate"] {

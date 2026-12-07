@@ -209,7 +209,6 @@ When you omit the subcommand, `pqc` runs `check`.
 | `pqc collect [--host NAME]` | Examine this machine and print a bundle for `pqc fleet import`. Saves nothing. Exits `0` even if there are problems. |
 | `pqc skill` | Print the embedded agent skill document (`skills/pqc/SKILL.md`). |
 | `pqc version` (`-V`, `--version`) | Print the installed `pqc` version. |
-
 | `pqc fleet ...` | Check several machines. See [fleet commands](#fleet-commands). |
 
 All subcommands except `check`, `report` (without `--output`), `prompt`, `fleet`, `skill`, and `version` always print JSON on `stdout` and do not take `--json`.
@@ -245,6 +244,8 @@ By default, `pqc` stores its SQLite database in a user-private directory:
 - **Windows:** `%LOCALAPPDATA%\pqc\pqc.db`
 
 Snapshots identify this machine by its short hostname. Those from `v0.2.1` and earlier call it `this-machine`. You can still read them, but they are not compared with newer ones, and decisions recorded for `this-machine` do not apply to the new name.
+
+`pqc` creates the database and any HTML reports for your account alone (mode `0600`), and refuses to write either through a symbolic link.
 
 When you run `sudo pqc`, the default path points to root's state directory. Pass `--db PATH` before the subcommand to share one database across runs.
 

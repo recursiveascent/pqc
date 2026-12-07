@@ -443,8 +443,10 @@ pub fn is_legacy_local(id: &str) -> bool {
 /// the one discovery would assign to that address.
 pub fn is_own_listener(t: &Target) -> bool {
     let Some(e) = &t.endpoint else { return false };
+    // Listeners have addresses: `this-machine.example.org` is a host's name.
+    let Ok(ip) = e.host.parse::<IpAddr>() else { return false };
     is_legacy_local(&t.id)
-        || t.id.split_once("--").zip(e.host.parse().ok()).is_some_and(|((host_id, _), ip)| {
+        || t.id.split_once("--").is_some_and(|(host_id, _)| {
             crate::valid_host_id(host_id) && t.id == listener_target_id(host_id, e.transport, ip, e.port)
         })
 }
@@ -844,6 +846,10 @@ mod tests {
         assert!(!is_own_listener(&at(&target_id("10.0.0.5", 22), "10.0.0.5")));
         // Snapshots and inventories saved before hostnames identified machines.
         assert!(is_own_listener(&at("this-machine-ssh-22", "127.0.0.1")));
+        // A host that is only named so.
+        let named = target_id("this-machine.example.org", 22);
+        assert!(is_legacy_local(&named), "{named}");
+        assert!(!is_own_listener(&at(&named, "this-machine.example.org")));
     }
 
     #[test]

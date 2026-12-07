@@ -2,7 +2,7 @@
 //! evaluates it. A host is free to send anything, so an imported bundle is
 //! hostile until validated, and the controller computes every ID itself.
 
-use crate::collect::{self, local::LocalMeta};
+use crate::collect::{self, local::{KEYS_COMMAND_LOCATOR, LocalMeta}};
 use crate::evidence::{
     Check, Evidence, Facts, HostFacts, KeyMaterial, ObservationSource, Reason, Role, ServiceBinding, Snapshot,
     SoftwareProduct, SoftwareProvenance, context,
@@ -93,7 +93,8 @@ pub struct MaterializedBundle {
     pub digest: H,
     pub captured_at: i64,
     pub collector_version: String,
-    /// As the host reported them; `hostname` need not be its host ID.
+    /// As the host reported them, but with `home_dir` escaped as locators are;
+    /// `hostname` need not be its host ID.
     pub host_facts: HostFacts,
     /// Listener `i` is target `i + 1`; target 0 is the host itself.
     pub inventory: Inventory,
@@ -267,6 +268,42 @@ fn printable(s: &str) -> String {
     format!("{shown} [{}]", &sha256_hex(s.as_bytes())[..16])
 }
 
+/// Whether a byte of a locator needs no escaping.
+fn plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"/._-+@~=:,#%".contains(&b)
+}
+
+/// A host's locator with everything that paths seldom contain, such as
+/// spaces, percent-escaped. Agents read locators, and a host could otherwise
+/// write to them in one.
+fn escape_locator(s: &str) -> String {
+    if s == KEYS_COMMAND_LOCATOR {
+        return s.into();
+    }
+    s.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What `escape_locator` escaped. It leaves `%` alone, so this is wrong about
+/// a locator that had both an escape of its own and something to escape.
+fn unescape_locator(s: &str) -> Option<String> {
+    let mut out = vec![];
+    let mut rest = s.as_bytes();
+    while let [b, tail @ ..] = rest {
+        let hex = tail.get(..2).filter(|h| *b == b'%' && h.iter().all(u8::is_ascii_hexdigit));
+        let byte = hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).filter(|b| !plain(*b));
+        out.push(byte.unwrap_or(*b));
+        rest = if byte.is_some() { &tail[2..] } else { tail };
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether `ctx` is the context whose only part is what `locator` locates.
+/// Contexts are of locators as collected, and importing escapes locators.
+pub(crate) fn is_context_of(ctx: &H, kind: &str, locator: &str) -> bool {
+    let of = |l: &str| *ctx == context(kind, &[l]);
+    of(locator) || locator.contains('%') && unescape_locator(locator).is_some_and(|l| of(&l))
+}
+
 /// Check a bundle from `host_id` and turn it into a snapshot of that host.
 /// Accepts the bundle alone or as printed by `pqc collect`.
 pub fn validate_and_materialize_bundle(
@@ -429,7 +466,7 @@ fn materialize(b: CollectBundle, host_id: &str, policy: &Policy) -> Result<Mater
     let mut obs_meta = BTreeMap::new();
     for o in b.observations {
         let ctx = rehash(&o.context_kind, &o.context_parts);
-        let id = ev.observe(target_id(o.listener_index), &ctx, &o.locator, o.role, o.facts);
+        let id = ev.observe(target_id(o.listener_index), &ctx, &escape_locator(&o.locator), o.role, o.facts);
         let meta = (o.source, o.key_material);
         if obs_meta.insert(id, meta).is_some_and(|other| other != meta) {
             return Err(err("INVALID_BUNDLE", "one observation has two sources"));
@@ -437,7 +474,7 @@ fn materialize(b: CollectBundle, host_id: &str, policy: &Policy) -> Result<Mater
     }
     for c in b.coverage {
         let ctx = rehash(&c.context_kind, &c.context_parts);
-        ev.cover(target_id(c.listener_index), &ctx, &c.locator, c.check, c.required, c.complete, c.reason);
+        ev.cover(target_id(c.listener_index), &ctx, &escape_locator(&c.locator), c.check, c.required, c.complete, c.reason);
     }
     if ev.observations.is_empty() && ev.coverage.is_empty() {
         // Otherwise a host could pass by reporting nothing.
@@ -445,11 +482,14 @@ fn materialize(b: CollectBundle, host_id: &str, policy: &Policy) -> Result<Mater
         ev.cover(target_id(None), &ctx, target_id(None), Check::Scope, true, false, Reason::NothingToExamine);
     }
     let snapshot = Snapshot::seal(inventory.hash(), hash("pqc/plan/v1", &plan), inventory.targets.clone(), ev);
+    // Reports look for it at the start of locators.
+    let mut host_facts = b.host_facts;
+    host_facts.home_dir = host_facts.home_dir.map(|h| escape_locator(&h));
     Ok(MaterializedBundle {
         digest,
         captured_at: b.captured_at,
         collector_version: b.collector_version,
-        host_facts: b.host_facts,
+        host_facts,
         inventory,
         plan,
         snapshot,

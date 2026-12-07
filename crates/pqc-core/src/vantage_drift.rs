@@ -3,8 +3,9 @@
 //! disagreement; and where it is unclear which configuration governs a
 //! service, or what that configuration says, nothing is concluded.
 
+use crate::bundle::is_context_of;
 use crate::evidence::{
-    Axis, Binding, Check, Facts, Observation, ObservationSource, Outcome, Role, ServiceBinding, Snapshot, context,
+    Axis, Binding, Check, Facts, Observation, ObservationSource, Outcome, Role, ServiceBinding, Snapshot,
 };
 use crate::policy::Policy;
 use crate::scope::{Endpoint, Transport};
@@ -315,7 +316,7 @@ fn tls_blocks<'a>(local: &'a Snapshot, row: &str) -> BTreeSet<&'a str> {
     let mut reads = vec![];
     for c in &local.coverage {
         let listener = || local.targets.iter().any(|t| t.id == c.target && t.endpoint.is_some());
-        if c.required || c.context == context("file", &[&c.locator]) || listener() {
+        if c.required || is_context_of(&c.context, "file", &c.locator) || listener() {
             others.insert(c.context.as_str());
         } else if matches!(c.check, Check::FileRead | Check::ArtifactParse) {
             reads.push(c.context.as_str());
