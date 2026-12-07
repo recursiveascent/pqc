@@ -3,10 +3,11 @@
 //! Remote banners, certificate names, key comments, paths and operator notes
 //! have no field here.
 
-use crate::evidence::{Facts, Role, Snapshot};
-use crate::policy::{Finding, Policy};
+use crate::evidence::{Facts, Observation, Role, Snapshot};
+use crate::fleet::{HostMode, Vantage};
+use crate::policy::{Finding, Policy, valid_algorithm_id};
 use crate::scope::{Target, valid_dns_name, valid_id};
-use crate::{H, Profile, Tier, Verdict};
+use crate::{H, Profile, Tier, Verdict, valid_hash, valid_host_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -45,6 +46,12 @@ pub struct PacketTarget {
     pub id: String,
     pub host: Option<String>,
     pub port: Option<u16>,
+    /// The rostered host, in fleet packets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_host: Option<String>,
+    /// Where the finding was seen from, in fleet packets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage: Option<Vantage>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -102,15 +109,20 @@ fn template_for(f: &Finding) -> &'static str {
     }
 }
 
-/// Only catalog ids reach a packet; `UNKNOWN:` ids carry a digest, not text.
-fn catalog_id(policy: &Policy, s: &str) -> bool {
-    policy.aliases.contains_key(s)
-        || s.strip_prefix("UNKNOWN:").is_some_and(|r| {
-            r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-')
-        })
-        || s.starts_with("tls-sig:") && s[8..].bytes().all(|b| b.is_ascii_digit())
+/// Whether the algorithms and fingerprint here are free of chosen text.
+fn valid_facts(policy: &Policy, o: &Observation) -> bool {
+    match &o.facts {
+        Facts::Key { algorithm, fingerprint, .. } => {
+            valid_algorithm_id(policy, o.role, None, algorithm) && valid_hash(fingerprint)
+        }
+        Facts::Offer { axis, offered, selected, .. } => {
+            offered.iter().chain(selected).all(|a| valid_algorithm_id(policy, o.role, Some(*axis), a))
+        }
+        Facts::Software { .. } => true,
+    }
 }
 
+/// Packet for a finding on an inventory target.
 pub fn packet(
     finding: &Finding,
     snapshot: &Snapshot,
@@ -119,11 +131,71 @@ pub fn packet(
     profile: Profile,
     policy: &Policy,
 ) -> Result<Packet, PacketError> {
+    let evidence = cited(finding, snapshot, target, policy)?;
+    let mut verify_argv: Vec<String> = ["pqc", "scan", "--inventory"].map(String::from).to_vec();
+    verify_argv.push(format!("@{inventory_hash}"));
+    verify_argv.extend(["--target".to_string(), target.id.clone()]);
+    if evidence.iter().any(|o| o.is_network()) {
+        verify_argv.push("--active".into());
+    }
+    verify_argv.extend(["--profile".to_string(), profile.as_str().to_string()]);
+    render(finding, &evidence, snapshot, target, profile, verify_argv)
+}
+
+/// Packet for a finding on a fleet host, in a snapshot taken from `vantage`.
+#[allow(clippy::too_many_arguments)]
+pub fn fleet_packet(
+    finding: &Finding,
+    snapshot: &Snapshot,
+    target: &Target,
+    host_id: &str,
+    host_mode: HostMode,
+    vantage: Vantage,
+    profile: Profile,
+    policy: &Policy,
+) -> Result<Packet, PacketError> {
+    if !valid_host_id(host_id) {
+        return Err(PacketError::InvalidIdentifier);
+    }
+    let evidence = cited(finding, snapshot, target, policy)?;
+    // Evidence from one vantage never resolves a finding from the other.
+    let (profile_id, key) = (profile.as_str(), finding.key.as_str());
+    let argv: &[&str] = match (vantage, host_mode) {
+        (Vantage::Probe, _) => {
+            &["pqc", "fleet", "scan", host_id, "--probe-only", "--profile", profile_id, "--expect-resolved", key]
+        }
+        (Vantage::Local, HostMode::Import) => {
+            &["pqc", "fleet", "import", "--host", host_id, "--profile", profile_id, "--expect-resolved", key, "-"]
+        }
+        // A probe-only host has local findings only if its mode has changed.
+        (Vantage::Local, HostMode::Ssh | HostMode::Local | HostMode::ProbeOnly) => {
+            &["pqc", "fleet", "scan", host_id, "--profile", profile_id, "--expect-resolved", key]
+        }
+    };
+    let verify_argv = argv.iter().map(|a| a.to_string()).collect();
+    let mut p = render(finding, &evidence, snapshot, target, profile, verify_argv)?;
+    p.v = 2;
+    p.target.fleet_host = Some(host_id.to_string());
+    p.target.vantage = Some(vantage);
+    Ok(p)
+}
+
+/// The observations behind an open finding on `target`, checked for text that
+/// must not reach a packet.
+fn cited<'a>(
+    finding: &Finding,
+    snapshot: &'a Snapshot,
+    target: &Target,
+    policy: &Policy,
+) -> Result<Vec<&'a Observation>, PacketError> {
     if finding.verdict == Verdict::Pass {
         return Err(PacketError::FindingCompliant);
     }
     if finding.target != target.id || !valid_id(&target.id) {
         return Err(PacketError::EvidenceMismatch);
+    }
+    if !valid_hash(&finding.key) || !finding.evidence.iter().all(|id| valid_hash(id)) {
+        return Err(PacketError::InvalidIdentifier);
     }
     let evidence: Vec<_> = finding
         .evidence
@@ -131,10 +203,23 @@ pub fn packet(
         .map(|id| snapshot.observations.iter().find(|o| &o.id == id && o.target == target.id))
         .collect::<Option<_>>()
         .ok_or(PacketError::EvidenceMismatch)?;
+    if !evidence.iter().all(|o| valid_facts(policy, o)) {
+        return Err(PacketError::InvalidIdentifier);
+    }
+    Ok(evidence)
+}
 
+fn render(
+    finding: &Finding,
+    evidence: &[&Observation],
+    snapshot: &Snapshot,
+    target: &Target,
+    profile: Profile,
+    verify_argv: Vec<String>,
+) -> Result<Packet, PacketError> {
     let mut observed = BTreeSet::new();
     let mut fingerprints = BTreeSet::new();
-    for o in &evidence {
+    for o in evidence {
         match &o.facts {
             Facts::Key { algorithm, fingerprint, .. } => {
                 observed.insert(algorithm.clone());
@@ -148,9 +233,6 @@ pub fn packet(
             }
             Facts::Software { .. } => {}
         }
-    }
-    if !observed.iter().all(|a| catalog_id(policy, a)) {
-        return Err(PacketError::InvalidIdentifier);
     }
     let version = snapshot.observations.iter().find_map(|o| match &o.facts {
         Facts::Software { version, .. } if o.target == target.id && o.context == finding.context => {
@@ -172,19 +254,11 @@ pub fn packet(
 
     let name = template_for(finding);
     let t = &templates()[name];
-    let mut verify_argv: Vec<String> = ["pqc", "scan", "--inventory"].map(String::from).to_vec();
-    verify_argv.push(format!("@{inventory_hash}"));
-    verify_argv.extend(["--target".to_string(), target.id.clone()]);
-    if evidence.iter().any(|o| o.is_network()) {
-        verify_argv.push("--active".into());
-    }
-    verify_argv.extend(["--profile".to_string(), profile.as_str().to_string()]);
-
     let excluded = if finding.verdict == Verdict::Unknown { vec![] } else { observed.iter().cloned().collect() };
     Ok(Packet {
         v: 1,
         template: name.to_string(),
-        target: PacketTarget { id: target.id.clone(), host, port },
+        target: PacketTarget { id: target.id.clone(), host, port, fleet_host: None, vantage: None },
         basis: Basis {
             role: finding.role,
             rule: finding.rule.clone(),
