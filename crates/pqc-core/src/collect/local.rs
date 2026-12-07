@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 struct Ctx<'a> {
@@ -127,16 +127,30 @@ fn tailscale_supports_pqc(version: &[u32]) -> bool {
     (major, minor, patch) >= (1, 106, 3)
 }
 
-/// Read a regular file of bounded size as text.
-fn read_bounded(path: &Path) -> std::io::Result<String> {
-    let m = fs::metadata(path)?;
+/// Open a regular file once, validate the descriptor that will be read (not a
+/// path re-resolved later), and read at most `LIMITS.max_file_bytes`. Reading
+/// one byte past the limit catches a file that grew after the stat.
+fn read_verified(path: &Path) -> std::io::Result<Vec<u8>> {
+    let f = fs::File::open(path)?;
+    let m = f.metadata()?;
     if !m.is_file() {
         return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
     }
     if m.len() > LIMITS.max_file_bytes {
         return Err(std::io::Error::new(ErrorKind::FileTooLarge, "too large"));
     }
-    fs::read_to_string(path)
+    let mut buf = Vec::new();
+    f.take(LIMITS.max_file_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > LIMITS.max_file_bytes {
+        return Err(std::io::Error::new(ErrorKind::FileTooLarge, "too large"));
+    }
+    Ok(buf)
+}
+
+/// Read a regular file of bounded size as text.
+fn read_bounded(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_verified(path)?)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "not utf-8"))
 }
 
 fn explicit_authorized_keys(c: &mut Ctx, path: &Path) {
@@ -167,22 +181,19 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
     let mut stack = vec![(root.to_path_buf(), 0u32)];
     let mut files = 0u64;
     while let Some((path, depth)) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        let real = if meta.file_type().is_symlink() {
-            match fs::canonicalize(&path) {
-                Ok(r) if c.roots.iter().any(|root| r.starts_with(root)) => r,
-                _ => {
-                    let ctx = context("file", &[&path.to_string_lossy()]);
-                    c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::Scope, false, false, Reason::ScopeDenied);
-                    continue;
-                }
+        // Resolve once and keep using the resolved path, so a symlink swapped
+        // mid-walk cannot steer the read outside the authorized roots.
+        let real = match fs::canonicalize(&path) {
+            Ok(r) if c.roots.iter().any(|root| r.starts_with(root)) => r,
+            _ => {
+                let ctx = context("file", &[&path.to_string_lossy()]);
+                c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::Scope, false, false, Reason::ScopeDenied);
+                continue;
             }
-        } else {
-            path.clone()
         };
         let Ok(meta) = fs::metadata(&real) else { continue };
         if meta.is_dir() {
-            if depth >= LIMITS.max_depth || meta.file_type().is_symlink() {
+            if depth >= LIMITS.max_depth {
                 continue;
             }
             let ctx = context("file", &[&path.to_string_lossy()]);
@@ -202,7 +213,7 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
                 c.ev.cover(c.target, &ctx, &root.to_string_lossy(), Check::RootRead, true, false, Reason::BudgetExhausted);
                 return;
             }
-            file(c, &path, meta.len(), trust_set);
+            file(c, &real, trust_set);
         }
     }
 }
@@ -210,18 +221,12 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
 const AUTHORIZED: &[&str] = &["authorized_keys", "authorized_keys2"];
 const KNOWN_HOSTS: &[&str] = &["known_hosts", "known_hosts2", "ssh_known_hosts"];
 
-fn file(c: &mut Ctx, path: &Path, len: u64, trust_set: Option<&H>) {
+fn file(c: &mut Ctx, path: &Path, trust_set: Option<&H>) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let loc = path.to_string_lossy().into_owned();
     let ctx = context("file", &[&loc]);
     let acceptance = trust_set.is_some() || AUTHORIZED.contains(&name.as_str()) || KNOWN_HOSTS.contains(&name.as_str());
-    if len > LIMITS.max_file_bytes {
-        if acceptance {
-            c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, Reason::TooLarge);
-        }
-        return;
-    }
-    let mut bytes = match fs::read(path) {
+    let mut bytes = match read_verified(path) {
         Ok(b) => b,
         Err(e) => {
             // Unreadable private keys are expected without privileges; only
@@ -645,23 +650,31 @@ fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
             continue;
         }
         let lloc = format!("{loc}:{}", i + 1);
-        let kind = if line.starts_with("AGE-PLUGIN-") {
-            "plugin"
-        } else if line.starts_with("AGE-SECRET-KEY-PQ-1")
-            || public.is_some_and(|p| p.starts_with("age1pq1") || p.starts_with("age1tagpq1"))
-        {
-            "mlkem768x25519"
+        let comment = public.take();
+        // A comment is only trusted when it agrees with the secret key format:
+        // classical `AGE-SECRET-KEY-1` is PQ solely in the tagged `age1tagpq1`
+        // identity format, and a bare `age1pq1` recipient implies PQ material.
+        let tagged = comment.is_some_and(|p| p.starts_with("age1tagpq1"));
+        let pq_comment = tagged || comment.is_some_and(|p| p.starts_with("age1pq1"));
+        let classical_comment = comment.is_some_and(|p| !pq_comment && p.starts_with("age1"));
+        let (kind, mismatch) = if line.starts_with("AGE-PLUGIN-") {
+            ("plugin", false)
+        } else if line.starts_with("AGE-SECRET-KEY-PQ-1") {
+            ("mlkem768x25519", classical_comment)
         } else if line.starts_with("AGE-SECRET-KEY-1") {
-            "x25519"
+            if tagged { ("mlkem768x25519", false) } else { ("x25519", pq_comment) }
         } else {
-            "unrecognized"
+            ("unrecognized", false)
         };
-        let fingerprint = match public.take() {
+        let fingerprint = match comment.filter(|_| !mismatch) {
             Some(p) => sha256_hex(p.as_bytes()),
             None => crate::hash("pqc/age-identity/v1", &(loc, i + 1)),
         };
         let k = KeyInfo { algorithm: c.policy.recognize("age", kind), bits: None, fingerprint };
         key_obs(c, ctx, &lloc, Role::FileEncryptionKey, k, Binding::Accepted, None);
+        if mismatch {
+            c.ev.cover(c.target, ctx, &lloc, Check::ArtifactParse, false, false, Reason::ParseError);
+        }
     }
     true
 }
@@ -840,47 +853,108 @@ fn openvpn(c: &mut Ctx, path: &Path) {
     }
 }
 
-/// Classify a strongSwan IKEv2/ESP proposal token into classical DH or ML-KEM KE.
-fn strongswan_proposal_kex(proposal: &str) -> Option<&'static str> {
-    let mut classical: Option<&'static str> = None;
-    let mut mlkem: Option<&'static str> = None;
+/// Map a strongSwan key-exchange token to the group it names.
+fn swan_group(tok: &str) -> Option<&'static str> {
+    Some(match tok {
+        "mlkem512" => "mlkem512",
+        "mlkem768" => "mlkem768",
+        "mlkem1024" => "mlkem1024",
+        "x25519" | "curve25519" => "x25519",
+        "x448" | "curve448" => "x448",
+        "ecp256" => "ecp256",
+        "ecp384" => "ecp384",
+        "ecp521" => "ecp521",
+        "modp2048" | "modp3072" | "modp4096" | "modp6144" | "modp8192" => "modp",
+        "modp768" | "modp1024" | "modp1536" => "modp-legacy",
+        _ => return None,
+    })
+}
+
+fn swan_classical_id(group: &str) -> &'static str {
+    match group {
+        "x448" => "ike-x448",
+        "ecp256" => "ike-ecp256",
+        "ecp384" => "ike-ecp384",
+        "ecp521" => "ike-ecp521",
+        "modp" => "ike-modp",
+        "modp-legacy" => "ike-modp-legacy",
+        _ => "ike-x25519",
+    }
+}
+
+fn swan_mlkem_id(group: &str) -> &'static str {
+    match group {
+        "mlkem1024" => "ike-mlkem1024",
+        "mlkem512" => "ike-mlkem512",
+        _ => "ike-mlkem768",
+    }
+}
+
+/// RFC 9370 hybrid: ML-KEM in an additional `keN_` slot next to a classical
+/// group in slot 0. Combinations without a policy identity return `None`.
+fn swan_hybrid_id(mlkem: &str, classical: &str) -> Option<&'static str> {
+    match (mlkem, classical) {
+        ("mlkem768", "x25519") => Some("ike-mlkem768-x25519"),
+        ("mlkem1024", "ecp384") => Some("ike-mlkem1024-ecp384"),
+        ("mlkem768", "ecp256") => Some("ike-mlkem768-ecp256"),
+        _ => None,
+    }
+}
+
+fn push_unique(ids: &mut Vec<&'static str>, id: &'static str) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+/// Every key exchange a strongSwan proposal permits. Bare tokens are slot-0
+/// alternatives that a peer may negotiate alone, so `x25519-mlkem768` allows
+/// plain x25519; `keN_` tokens are RFC 9370 additions always combined with
+/// slot 0, so `x25519-ke1_mlkem768` is the hybrid and only the hybrid.
+fn strongswan_proposal_kex(proposal: &str) -> Vec<&'static str> {
+    let (mut slot0, mut additional): (Vec<&'static str>, Vec<&'static str>) = (vec![], vec![]);
     for raw in proposal.trim().trim_end_matches('!').split('-') {
         let tok = raw.trim().to_ascii_lowercase();
-        let stripped = tok
+        let (name, slot) = match tok
             .strip_prefix("ke1_")
             .or_else(|| tok.strip_prefix("ke2_"))
             .or_else(|| tok.strip_prefix("ke3_"))
-            .unwrap_or(&tok);
-        match stripped {
-            "mlkem1024" => mlkem = Some("mlkem1024"),
-            "mlkem768" => mlkem = Some("mlkem768"),
-            "mlkem512" => mlkem = Some("mlkem512"),
-            "x25519" | "curve25519" => classical = Some("x25519"),
-            "x448" | "curve448" => classical = Some("x448"),
-            "ecp256" => classical = Some("ecp256"),
-            "ecp384" => classical = Some("ecp384"),
-            "ecp521" => classical = Some("ecp521"),
-            "modp2048" | "modp3072" | "modp4096" | "modp6144" | "modp8192" => classical = Some("modp"),
-            "modp768" | "modp1024" | "modp1536" => classical = Some("modp-legacy"),
-            _ => {}
+        {
+            Some(rest) => (rest, &mut additional),
+            None => (tok.as_str(), &mut slot0),
+        };
+        if let Some(g) = swan_group(name) {
+            slot.push(g);
         }
     }
-    match (mlkem, classical) {
-        (Some("mlkem768"), Some("x25519")) => Some("ike-mlkem768-x25519"),
-        (Some("mlkem1024"), Some("ecp384")) => Some("ike-mlkem1024-ecp384"),
-        (Some("mlkem768"), Some("ecp256")) => Some("ike-mlkem768-ecp256"),
-        (Some("mlkem1024"), _) => Some("ike-mlkem1024"),
-        (Some("mlkem768"), _) => Some("ike-mlkem768"),
-        (Some("mlkem512"), _) => Some("ike-mlkem512"),
-        (None, Some("x25519")) => Some("ike-x25519"),
-        (None, Some("x448")) => Some("ike-x448"),
-        (None, Some("ecp256")) => Some("ike-ecp256"),
-        (None, Some("ecp384")) => Some("ike-ecp384"),
-        (None, Some("ecp521")) => Some("ike-ecp521"),
-        (None, Some("modp")) => Some("ike-modp"),
-        (None, Some("modp-legacy")) => Some("ike-modp-legacy"),
-        _ => None,
+    let mlkems: Vec<&'static str> = additional.into_iter().filter(|g| g.starts_with("mlkem")).collect();
+    let mut ids: Vec<&'static str> = vec![];
+    if slot0.is_empty() {
+        for m in &mlkems {
+            push_unique(&mut ids, swan_mlkem_id(m));
+        }
     }
+    for g in &slot0 {
+        if g.starts_with("mlkem") {
+            push_unique(&mut ids, swan_mlkem_id(g));
+            continue;
+        }
+        if mlkems.is_empty() {
+            push_unique(&mut ids, swan_classical_id(g));
+            continue;
+        }
+        // A keN_ ML-KEM slot does not hide a slot-0 classical alternative.
+        for m in &mlkems {
+            match swan_hybrid_id(m, g) {
+                Some(id) => push_unique(&mut ids, id),
+                None => {
+                    push_unique(&mut ids, swan_mlkem_id(m));
+                    push_unique(&mut ids, swan_classical_id(g));
+                }
+            }
+        }
+    }
+    ids
 }
 
 /// strongSwan configuration (`swanctl.conf` / `ipsec.conf`): parses IKE/ESP
@@ -908,7 +982,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
                 let lloc = format!("{loc}:{line_no}");
                 let pctx = context("strongswan-proposal", &[&lloc]);
                 for prop in val.split(',') {
-                    if let Some(id) = strongswan_proposal_kex(prop) {
+                    for id in strongswan_proposal_kex(prop) {
                         let alg = c.policy.recognize("vpn-kex", id);
                         c.ev.observe(c.target, &pctx, &lloc, Role::VpnKex, Facts::Offer {
                             row: "strongswan".into(),
@@ -1141,6 +1215,39 @@ fn pgp_curve_name(alg: u8, oid: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Public-key material sizes per algorithm (RFC 9580, RFC 9980). A truncated
+/// or malformed key packet must never be classified as if it held a key: v6
+/// packets declare their exact public-key length.
+fn pgp_material_ok(alg: u8, mat: &[u8], v6: bool) -> bool {
+    // `mat` is the exact public-key field in v6 packets, an open-ended body in v4.
+    let at_least = |n: usize| if v6 { mat.len() == n } else { mat.len() >= n };
+    let mpi = |m: &[u8]| m.get(..2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize);
+    match alg {
+        // RSA: bit-length-prefixed n followed by e.
+        1..=3 => mpi(mat).is_some_and(|bits| bits >= 512 && mat.len() >= 2 + bits.div_ceil(8) + 2),
+        // ElGamal and DSA: at least one non-empty MPI.
+        16 | 17 => mpi(mat).is_some_and(|bits| bits > 0 && mat.len() >= 2 + bits.div_ceil(8)),
+        // Legacy ECDH/ECDSA/EdDSA: 1-byte OID length, the curve OID, then an MPI.
+        18 | 19 | 22 => match mat.split_first() {
+            Some((&n, rest)) => {
+                pgp_curve_name(alg, rest.get(..n as usize).unwrap_or_default()).is_some()
+                    && rest.len() >= n as usize + 4
+            }
+            None => false,
+        },
+        25 | 27 => at_least(32),
+        26 => at_least(56),
+        28 => at_least(57),
+        30 => at_least(1984),
+        31 => at_least(2649),
+        32 | 33 => at_least(32),
+        34 => at_least(64),
+        35 => at_least(1216),
+        36 => at_least(1624),
+        _ => false,
+    }
+}
+
 /// Parse OpenPGP public/secret key packet headers (RFC 4880, RFC 9580, RFC 9980).
 /// Only the public-key prefix is read; secret key material is never parsed.
 fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
@@ -1198,9 +1305,19 @@ fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
             continue;
         }
         let Some(&ver) = body.first() else { continue };
-        let (alg, mat) = match ver {
-            4 if body.len() >= 6 => (body[5], &body[6..]),
-            6 if body.len() >= 10 => (body[5], &body[10..]),
+        // v6 declares the public-key length, so the exact public portion is known
+        // and a truncated packet is detectable; v4 leaves it open-ended.
+        let (alg, mat, key_end) = match ver {
+            4 if body.len() >= 6 => (body[5], &body[6..], None),
+            6 if body.len() >= 10 => {
+                let pub_len = u32::from_be_bytes([body[6], body[7], body[8], body[9]]) as usize;
+                let end = 10usize.checked_add(pub_len).filter(|&e| e <= body.len());
+                let Some(end) = end else {
+                    c.ev.cover(c.target, ctx, loc, Check::ArtifactParse, false, false, Reason::ParseError);
+                    continue;
+                };
+                (body[5], &body[10..end], Some(end))
+            }
             _ => continue,
         };
         let (name, bits) = match alg {
@@ -1227,15 +1344,20 @@ fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
             36 => (Some("mlkem1024-x448"), None),
             _ => (None, None),
         };
-        let alg_id = match name {
-            Some(n) => c.policy.recognize("pgp-key", n),
-            None => c.policy.recognize("pgp-key", &alg.to_string()),
-        };
+        let material_ok = if name.is_some() { pgp_material_ok(alg, mat, ver == 6) } else { !mat.is_empty() };
+        if !material_ok {
+            c.ev.cover(c.target, ctx, loc, Check::ArtifactParse, false, false, Reason::ParseError);
+            continue;
+        }
+        let numeric = alg.to_string();
+        let alg_id = c.policy.recognize("pgp-key", name.unwrap_or(&numeric));
         idx += 1;
-        // Hash only the public header prefix (first <= 64 bytes) so secret
-        // material in tag 5/7 packets never contributes to the digest.
-        let prefix_len = body.len().min(64);
-        let fingerprint = sha256_hex(&body[..prefix_len]);
+        // Fingerprint the public-key portion only: the exact v6 field, else a
+        // bounded header prefix so secret material never contributes.
+        let fingerprint = match key_end {
+            Some(end) => sha256_hex(&body[..end]),
+            None => sha256_hex(&body[..body.len().min(64)]),
+        };
         let binding = if matches!(tag, 5 | 7) { Binding::Accepted } else { Binding::Unbound };
         let lloc = format!("{loc}#{idx}");
         let k = KeyInfo { algorithm: alg_id, bits, fingerprint };
@@ -1336,6 +1458,72 @@ mod tests {
 
     fn spec(roots: Vec<PathBuf>) -> LocalSpec {
         LocalSpec { roots, ..Default::default() }
+    }
+
+    #[test]
+    fn walk_reads_a_bounded_descriptor_validated_snapshot() {
+        let p = Policy::embedded();
+        let d = tmpdir("bounded");
+        let big = vec![b'a'; (LIMITS.max_file_bytes + 1) as usize];
+        fs::write(d.join("authorized_keys"), &big).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &spec(vec![d.clone()]), p, &mut ev);
+        assert!(ev.coverage.iter().any(|c| c.check == Check::FileRead && c.reason == Reason::TooLarge));
+        assert!(ev.observations.is_empty(), "an oversized acceptance file is never read");
+        // The descriptor-validated reader accepts exactly the limit, not one byte more.
+        fs::write(d.join("at-limit"), vec![b'a'; LIMITS.max_file_bytes as usize]).unwrap();
+        assert_eq!(read_bounded(&d.join("at-limit")).unwrap().len() as u64, LIMITS.max_file_bytes);
+        assert_eq!(read_bounded(&d.join("authorized_keys")).unwrap_err().kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_never_follows_a_symlink_out_of_the_roots() {
+        let p = Policy::embedded();
+        let outside = tmpdir("outside");
+        fs::write(outside.join("keys"), ED25519).unwrap();
+        let d = tmpdir("escape");
+        std::os::unix::fs::symlink(outside.join("keys"), d.join("authorized_keys")).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &spec(vec![d]), p, &mut ev);
+        assert!(ev.coverage.iter().any(|c| c.check == Check::Scope && c.reason == Reason::ScopeDenied));
+        assert!(ev.observations.is_empty(), "the escaping symlink is not read");
+    }
+
+    #[test]
+    fn strongswan_slot0_alternatives_are_not_hybrids() {
+        let p = Policy::embedded();
+        let d = tmpdir("swan");
+        let run = |proposals: &str| {
+            let f = d.join("swanctl.conf");
+            fs::write(&f, format!("connections {{\n  gw {{\n    proposals = {proposals}\n  }}\n}}\n")).unwrap();
+            let mut ev = Evidence::default();
+            collect("t", &LocalSpec { strongswan: vec![f], ..Default::default() }, p, &mut ev);
+            let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+            rules(&a)
+        };
+        // Both tokens are slot-0 alternatives, so a peer may negotiate x25519 alone.
+        let r = run("aes256gcm16-prfsha384-x25519-mlkem768");
+        assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
+        // `ke1_` makes ML-KEM a required additional exchange next to slot-0 x25519.
+        let r = run("aes256gcm16-prfsha384-x25519-ke1_mlkem768");
+        assert!(r.contains(&("KEX_X25519MLKEM768".into(), Some(crate::Tier::P3), crate::Verdict::Pass)), "{r:?}");
+        assert!(r.iter().all(|(rule, _, _)| rule != "KEX_X25519"), "{r:?}");
+    }
+
+    #[test]
+    fn age_pq_comment_does_not_upgrade_a_classical_secret_key() {
+        let p = Policy::embedded();
+        let d = tmpdir("agemismatch");
+        fs::write(d.join("keys.txt"), "# public key: age1pq1examplerecipient\nAGE-SECRET-KEY-1QQQQSECRETMATERIALQQQQ\n").unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &spec(vec![d]), p, &mut ev);
+        assert!(ev.coverage.iter().any(|c| c.check == Check::ArtifactParse && c.reason == Reason::ParseError));
+        assert!(!crate::canonical(&ev.observations).windows(6).any(|w| w == b"SECRET"));
+        let a = evaluate(&Snapshot::seal("s".into(), "p".into(), vec![], ev), p, Profile::ImmediateHybrid);
+        let r = rules(&a);
+        assert!(r.contains(&("KEX_X25519".into(), Some(crate::Tier::P0), crate::Verdict::Fail)), "{r:?}");
+        assert!(r.iter().all(|(rule, _, _)| rule != "KEX_X25519MLKEM768"), "{r:?}");
     }
 
     fn rules(a: &crate::policy::Assessment) -> Vec<(String, Option<crate::Tier>, crate::Verdict)> {
@@ -1510,6 +1698,47 @@ mod tests {
         assert_eq!(a.findings[0].evidence.len(), 2);
     }
 
+    /// v6 secret-key packet (tag 5) with `mat_len` bytes of declared public key.
+    fn pgp_v6_key(alg: u8, mat_len: usize) -> Vec<u8> {
+        pgp_secret_key(alg, &vec![0xAB; mat_len], mat_len)
+    }
+
+    /// v6 secret-key packet (tag 5) declaring `declared` public-key bytes.
+    fn pgp_secret_key(alg: u8, mat: &[u8], declared: usize) -> Vec<u8> {
+        let mut body = vec![6, 0, 0, 0, 1, alg];
+        body.extend((declared as u32).to_be_bytes());
+        body.extend_from_slice(mat);
+        let n = body.len();
+        let mut pkt = vec![0xC5];
+        if n < 192 {
+            pkt.push(n as u8);
+        } else if n < 8384 {
+            pkt.extend([(192 + ((n - 192) >> 8)) as u8, ((n - 192) & 0xFF) as u8]);
+        } else {
+            pkt.push(255);
+            pkt.extend((n as u32).to_be_bytes());
+        }
+        pkt.extend(body);
+        pkt
+    }
+
+    #[test]
+    fn openpgp_truncated_key_material_is_a_gap_not_a_pass() {
+        let p = Policy::embedded();
+        let d = tmpdir("pgptrunc");
+        let pgp = d.join("pgp");
+        fs::create_dir_all(&pgp).unwrap();
+        // RFC 9980 alg 30 needs 1984 public-key bytes; this one declares 4.
+        let mut pkt = pgp_v6_key(30, 4);
+        // The same packet shape declaring 1984 bytes while carrying 4.
+        pkt.extend(pgp_secret_key(30, &[1, 2, 3, 4], 1984));
+        fs::write(pgp.join("truncated.pgp"), &pkt).unwrap();
+        let mut ev = Evidence::default();
+        collect("t", &LocalSpec { roots: vec![pgp], ..Default::default() }, p, &mut ev);
+        assert_eq!(ev.coverage.iter().filter(|c| c.check == Check::ArtifactParse && c.reason == Reason::ParseError).count(), 2);
+        assert!(ev.observations.is_empty(), "no key is observed for truncated material");
+    }
+
     #[test]
     fn openvpn_strongswan_git_signing_tailscale_peers_and_openpgp() {
         let p = Policy::embedded();
@@ -1573,11 +1802,8 @@ mod tests {
         // OpenPGP v6 packets (RFC 9980 alg 30 ML-DSA-65+Ed25519 and alg 27 Ed25519).
         let pgp_dir = d.join("pgp");
         fs::create_dir_all(&pgp_dir).unwrap();
-        let mut pkt = vec![];
-        // Tag 5 (Secret-Key), new format 0xC5, len 14, v6, time(4), alg=27 (Ed25519), keylen(4)=4, material(4)
-        pkt.extend([0xC5, 14, 6, 0, 0, 0, 1, 27, 0, 0, 0, 4, 1, 2, 3, 4]);
-        // Tag 5 (Secret-Key), new format 0xC5, len 14, v6, time(4), alg=30 (ML-DSA-65+Ed25519), keylen(4)=4, material(4)
-        pkt.extend([0xC5, 14, 6, 0, 0, 0, 2, 30, 0, 0, 0, 4, 5, 6, 7, 8]);
+        let mut pkt = pgp_v6_key(27, 32);
+        pkt.extend(pgp_v6_key(30, 1984));
         fs::write(pgp_dir.join("keys.pgp"), &pkt).unwrap();
         let mut ev = Evidence::default();
         collect("t", &LocalSpec { roots: vec![pgp_dir], ..Default::default() }, p, &mut ev);
