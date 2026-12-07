@@ -218,6 +218,13 @@ impl Store {
         }
         let targets: Vec<Target> =
             inventory.targets.iter().filter(|t| plan.targets.contains(&t.id)).cloned().collect();
+        // Stored rows are attacker-reachable, so re-derive the evidence hash
+        // rather than trusting the recorded one.
+        observations.sort_by(|a, b| a.id.cmp(&b.id));
+        coverage.sort_by(|a, b| a.id.cmp(&b.id));
+        if hash("pqc/evidence/v1", &(&observations, &coverage)) != evidence_hash {
+            return Err(StoreError::Integrity(format!("stored evidence for snapshot {id} differs from evidence_hash")));
+        }
         let snapshot = Snapshot {
             scope_hash: inventory.hash(),
             plan_hash: hash("pqc/plan/v1", &plan),
@@ -239,17 +246,15 @@ impl Store {
     }
 
     pub fn assessment(&self, snapshot_id: i64, profile: Profile, policy_hash: &H) -> R<Option<Assessment>> {
-        let found: Option<i64> = self
+        let found: Option<String> = self
             .conn
             .query_row(
-                "SELECT 1 FROM assessment WHERE snapshot_id = ?1 AND policy_hash = ?2 AND profile = ?3",
+                "SELECT result_hash FROM assessment WHERE snapshot_id = ?1 AND policy_hash = ?2 AND profile = ?3",
                 params![snapshot_id, policy_hash, profile.as_str()],
                 |r| r.get(0),
             )
             .optional()?;
-        if found.is_none() {
-            return Ok(None);
-        }
+        let Some(result_hash) = found else { return Ok(None) };
         let stored = self.snapshot(snapshot_id)?;
         let mut stmt = self.conn.prepare(
             "SELECT detail FROM finding WHERE snapshot_id = ?1 AND policy_hash = ?2 AND profile = ?3",
@@ -263,6 +268,11 @@ impl Store {
         let fresh = crate::policy::evaluate(&stored.snapshot, Policy::embedded(), profile);
         if fresh.findings.len() != findings.len() || fresh.findings.iter().any(|f| !findings.contains(f)) {
             return Err(StoreError::Integrity("stored findings differ from evaluation".into()));
+        }
+        // The result hash covers coverage too, so dropped or edited coverage
+        // rows cannot pass here even if the evidence hash was rewritten.
+        if hash("pqc/assessment/v1", &fresh) != result_hash {
+            return Err(StoreError::Integrity(format!("stored assessment {snapshot_id} differs from result_hash")));
         }
         Ok(Some(fresh))
     }
@@ -346,6 +356,7 @@ impl Store {
         if let Some(d) = existing {
             let d = d?;
             let same = d.snapshot_id == input.snapshot_id
+                && d.policy_hash == *policy_hash
                 && d.profile == input.profile
                 && d.target == input.target
                 && d.finding_key == input.finding_key
@@ -476,7 +487,7 @@ fn insert_assessment(tx: &rusqlite::Transaction, snapshot_id: i64, a: &Assessmen
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evidence::{Binding, Evidence, Facts, Role, context};
+    use crate::evidence::{Binding, Check, Evidence, Facts, Reason, Role, context};
     use crate::policy::{Action, evaluate};
 
     fn fixture() -> (Inventory, Plan, Snapshot) {
@@ -492,6 +503,7 @@ mod tests {
             algorithm: "ssh-key:ssh-rsa".into(), bits: Some(2048), fingerprint: "ff".into(),
             binding: Binding::Accepted, set: Some(ctx.clone()),
         });
+        ev.cover("host-a", &ctx, "/x/authorized_keys:9", Check::ArtifactParse, true, false, Reason::ParseError);
         let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), ev);
         (inv, plan, snap)
     }
@@ -532,6 +544,57 @@ mod tests {
         assert!(matches!(s.record_decision(&no_note, &p.hash), Err(StoreError::Invalid(_))));
         assert_eq!(s.decisions(Profile::ImmediateHybrid, &p.hash).unwrap().len(), 1);
         assert_eq!(s.inventory_by_hash(&inv.hash()).unwrap(), Some(inv));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("pqc-store-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn decision_id_does_not_survive_a_policy_change() {
+        let path = temp("policy");
+        let mut s = Store::open(&path).unwrap();
+        let (inv, plan, snap) = fixture();
+        let p = Policy::embedded();
+        let a = evaluate(&snap, p, Profile::ImmediateHybrid);
+        let id = s.commit_scan("r1", &"h1".into(), 10, &inv, &plan, &snap, &a).unwrap();
+        let input = DecisionInput {
+            id: "d1".into(), snapshot_id: id, profile: Profile::ImmediateHybrid, target: "host-a".into(),
+            finding_key: a.findings[0].key.clone(), expected_revision: 0, action: Action::Accept,
+            actor: "ops".into(), effective_at: 0, expires_at: Some(100),
+            isolation_note: "jump host only".into(), rationale: "rotation".into(),
+        };
+        s.record_decision(&input, &p.hash).unwrap();
+        // Reusing the id under an upgraded policy must not replay the old waiver.
+        let upgraded: H = "policy-after-upgrade".into();
+        assert!(matches!(s.record_decision(&input, &upgraded), Err(StoreError::Conflict("DECISION_ID_CONFLICT"))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tampered_coverage_is_detected() {
+        let path = temp("tamper");
+        let mut s = Store::open(&path).unwrap();
+        let (inv, plan, snap) = fixture();
+        let p = Policy::embedded();
+        let a = evaluate(&snap, p, Profile::ImmediateHybrid);
+        assert!(a.partial());
+        let id = s.commit_scan("r1", &"h1".into(), 10, &inv, &plan, &snap, &a).unwrap();
+
+        // Deleting the required incomplete row would flip the scan to complete.
+        let n = s.conn.execute("DELETE FROM observation WHERE snapshot_id = ?1 AND kind = 'COVERAGE'", [id]).unwrap();
+        assert_eq!(n, 1);
+        assert!(matches!(s.snapshot(id), Err(StoreError::Integrity(_))));
+        assert!(matches!(s.assessment(id, Profile::ImmediateHybrid, &p.hash), Err(StoreError::Integrity(_))));
+
+        // Rewriting the evidence hash hides it from `snapshot`, not from `assessment`.
+        let rewritten = hash("pqc/evidence/v1", &(&snap.observations, &Vec::<Coverage>::new()));
+        s.conn.execute("UPDATE snapshot SET evidence_hash = ?2 WHERE id = ?1", params![id, rewritten]).unwrap();
+        assert!(s.snapshot(id).is_ok());
+        assert!(matches!(s.assessment(id, Profile::ImmediateHybrid, &p.hash), Err(StoreError::Integrity(_))));
         let _ = std::fs::remove_file(&path);
     }
 }
