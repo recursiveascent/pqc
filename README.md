@@ -4,27 +4,27 @@
 
 `pqc` does not change configuration files, rotate keys, log in to hosts, or sweep networks. It reads only local files you allow and contacts only hosts you name.
 
-See a [sanitized sample HTML report](https://recursiveascent.github.io/pqc/sample-report.html) ([source](docs/sample-report.html)) or download the latest release from [GitHub Releases](https://github.com/recursiveascent/pqc/releases/tag/v0.1.0).
+See a [sanitized sample HTML report](https://recursiveascent.github.io/pqc/sample-report.html) ([source](docs/sample-report.html)) or download the latest release from [GitHub Releases](https://github.com/recursiveascent/pqc/releases/tag/v0.2.0).
 
 ## Quick start
 
 ### Download a pre-built binary
 
-Grab the latest archive from the [`v0.1.0` release](https://github.com/recursiveascent/pqc/releases/tag/v0.1.0) (verified against [`SHA256SUMS.txt`](https://github.com/recursiveascent/pqc/releases/download/v0.1.0/SHA256SUMS.txt)):
+Grab the latest archive from the [`v0.2.0` release](https://github.com/recursiveascent/pqc/releases/tag/v0.2.0) (verified against [`SHA256SUMS.txt`](https://github.com/recursiveascent/pqc/releases/download/v0.2.0/SHA256SUMS.txt)):
 
 | Platform | Archive |
 |---|---|
-| macOS (Apple Silicon) | [`pqc-v0.1.0-aarch64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.1.0/pqc-v0.1.0-aarch64-apple-darwin.tar.gz) |
-| macOS (Intel) | [`pqc-v0.1.0-x86_64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.1.0/pqc-v0.1.0-x86_64-apple-darwin.tar.gz) |
-| Linux (`x86_64`) | [`pqc-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.1.0/pqc-v0.1.0-x86_64-unknown-linux-gnu.tar.gz) |
-| Linux (`aarch64`) | [`pqc-v0.1.0-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.1.0/pqc-v0.1.0-aarch64-unknown-linux-gnu.tar.gz) |
+| macOS (Apple Silicon) | [`pqc-v0.2.0-aarch64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.0/pqc-v0.2.0-aarch64-apple-darwin.tar.gz) |
+| macOS (Intel) | [`pqc-v0.2.0-x86_64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.0/pqc-v0.2.0-x86_64-apple-darwin.tar.gz) |
+| Linux (`x86_64`) | [`pqc-v0.2.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.0/pqc-v0.2.0-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux (`aarch64`) | [`pqc-v0.2.0-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.0/pqc-v0.2.0-aarch64-unknown-linux-gnu.tar.gz) |
 
 For example, on macOS (Apple Silicon):
 
 ```sh
-curl -fsSLO https://github.com/recursiveascent/pqc/releases/download/v0.1.0/pqc-v0.1.0-aarch64-apple-darwin.tar.gz
-tar -xzf pqc-v0.1.0-aarch64-apple-darwin.tar.gz
-install -m 755 pqc-v0.1.0-aarch64-apple-darwin/pqc /usr/local/bin/pqc
+curl -fsSLO https://github.com/recursiveascent/pqc/releases/download/v0.2.0/pqc-v0.2.0-aarch64-apple-darwin.tar.gz
+tar -xzf pqc-v0.2.0-aarch64-apple-darwin.tar.gz
+install -m 755 pqc-v0.2.0-aarch64-apple-darwin/pqc /usr/local/bin/pqc
 ```
 
 ### Build from source
