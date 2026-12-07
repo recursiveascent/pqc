@@ -6,7 +6,7 @@
 //! credential is ever sent.
 
 use super::local::key_blob;
-use super::{Pacer, read_string};
+use super::{Pacer, Timed, read_string};
 use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
@@ -20,6 +20,9 @@ const MAX_PACKET: usize = 35_000;
 const CLIENT_ID: &[u8] = b"SSH-2.0-pqc_audit_0.1";
 /// Host-key types fetched per endpoint; each costs one connection.
 const MAX_HOST_KEY_TYPES: usize = 8;
+/// Non-key-exchange packets skipped while waiting for the KEX reply. A peer
+/// that only ever sends IGNORE or DEBUG would otherwise keep us reading.
+const MAX_SKIPPED_PACKETS: usize = 64;
 
 pub(crate) struct KexInit {
     pub(crate) kex: Vec<String>,
@@ -48,43 +51,47 @@ impl ProbeError {
 }
 
 pub(crate) fn probe(target: &str, addr: SocketAddr, policy: &Policy, pacer: &mut Pacer, ev: &mut Evidence) {
+    probe_within(target, addr, policy, pacer, ev, Duration::from_millis(LIMITS.handshake_timeout_ms));
+}
+
+/// `probe` with an explicit total handshake budget, so tests need not wait
+/// out the production limit.
+pub(crate) fn probe_within(
+    target: &str,
+    addr: SocketAddr,
+    policy: &Policy,
+    pacer: &mut Pacer,
+    ev: &mut Evidence,
+    limit: Duration,
+) {
     let loc = addr.to_string();
     let ctx = context("ssh-endpoint", &[&loc]);
     pacer.wait();
-    let (k, mut first) = match connect(addr) {
-        Ok(s) => match parse_kexinit(&s.i_s) {
-            Some(mut k) => {
-                k.openssh = openssh_version(&s.v_s);
-                k.debian = debian_release(&s.v_s);
-                (k, Some(s))
-            }
-            None => {
-                ev.cover(target, &ctx, &loc, Check::EndpointProbe, true, false, Reason::ProtocolError);
-                return;
-            }
-        },
+    let kex = match connect(addr, limit) {
+        Ok(s) => s,
         Err(e) => {
             ev.cover(target, &ctx, &loc, Check::EndpointProbe, true, false, e.reason());
             return;
         }
     };
-    record(target, &ctx, &loc, &k, policy, ev);
+    record(target, &ctx, &loc, &kex.kex, policy, ev);
 
-    let types = host_key_types(&k.host_key);
-    let Some(method) = preferred(&k.kex) else {
+    let types = host_key_types(&kex.kex.host_key);
+    let Some(method) = preferred(&kex.kex.kex) else {
         // Only key exchanges this client cannot run (e.g. finite-field DH):
         // the host keys stay unobserved.
         let rloc = format!("{loc} host keys");
         ev.cover(target, &ctx, &rloc, Check::ProbeRow, true, false, Reason::ClientUnsupported);
         return;
     };
+    let mut first = Some(kex);
     for alg in types {
         let rloc = format!("{loc} host key {alg}");
         let session = match first.take() {
             Some(s) => Ok(s),
             None => {
                 pacer.wait();
-                connect(addr)
+                connect(addr, limit)
             }
         };
         match session.and_then(|s| host_key(s, &method, &alg)) {
@@ -205,11 +212,13 @@ fn preferred(kex: &[String]) -> Option<(Method, String)> {
 }
 
 struct Session {
-    r: BufReader<TcpStream>,
+    r: BufReader<Timed>,
     /// Server identification string without CR LF.
     v_s: Vec<u8>,
     /// Server KEXINIT payload.
     i_s: Vec<u8>,
+    /// The same KEXINIT, parsed and validated on every connection.
+    kex: KexInit,
 }
 
 fn io_err(e: std::io::Error) -> ProbeError {
@@ -219,14 +228,11 @@ fn io_err(e: std::io::Error) -> ProbeError {
     }
 }
 
-fn connect(addr: SocketAddr) -> Result<Session, ProbeError> {
+fn connect(addr: SocketAddr, limit: Duration) -> Result<Session, ProbeError> {
     let sock = TcpStream::connect_timeout(&addr, Duration::from_millis(LIMITS.connect_timeout_ms))
         .map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { ProbeError::Timeout } else { ProbeError::Connect })?;
-    let t = Some(Duration::from_millis(LIMITS.handshake_timeout_ms));
-    sock.set_read_timeout(t).map_err(io_err)?;
-    sock.set_write_timeout(t).map_err(io_err)?;
-    (&sock).write_all(&[CLIENT_ID, b"\r\n"].concat()).map_err(io_err)?;
-    let mut r = BufReader::new(sock);
+    let mut r = BufReader::new(Timed::new(sock, limit));
+    r.get_mut().write_all(&[CLIENT_ID, b"\r\n"].concat()).map_err(io_err)?;
 
     // RFC 4253 §4.2: the server may send other lines before its identification.
     let mut banner = None;
@@ -249,10 +255,12 @@ fn connect(addr: SocketAddr) -> Result<Session, ProbeError> {
         v_s.pop();
     }
     let i_s = read_packet(&mut r)?;
-    if i_s.first() != Some(&20) {
-        return Err(ProbeError::Protocol);
-    }
-    Ok(Session { r, v_s, i_s })
+    // Validate here, on every connection: a reconnect for another host-key
+    // type must fail cleanly rather than panic on a truncated KEXINIT.
+    let mut kex = parse_kexinit(&i_s).ok_or(ProbeError::Protocol)?;
+    kex.openssh = openssh_version(&v_s);
+    kex.debian = debian_release(&v_s);
+    Ok(Session { r, v_s, i_s, kex })
 }
 
 /// Read one cleartext binary packet and return its payload.
@@ -302,7 +310,7 @@ fn host_key(mut s: Session, method: &(Method, String), host_alg: &str) -> Result
     let (method, name) = method;
     // Echo the server's cipher, MAC, compression and language lists so they
     // cannot prevent negotiation; this client never uses them.
-    let mut lists = &s.i_s[17..];
+    let mut lists = s.i_s.get(17..).ok_or(ProbeError::Protocol)?;
     for _ in 0..2 {
         read_string(&mut lists).ok_or(ProbeError::Protocol)?;
     }
@@ -336,11 +344,18 @@ fn host_key(mut s: Session, method: &(Method, String), host_alg: &str) -> Result
     let sock = s.r.get_mut();
     sock.write_all(&[packet(&i_c), packet(&init)].concat()).map_err(io_err)?;
 
+    let mut skipped = 0;
     let reply = loop {
         let p = read_packet(&mut s.r)?;
         match p.first() {
             Some(31) => break p,
-            Some(2 | 4) => continue, // IGNORE, DEBUG
+            // IGNORE, DEBUG, EXT_INFO: bounded, so a flood cannot stall us.
+            Some(2 | 4 | 7) => {
+                skipped += 1;
+                if skipped > MAX_SKIPPED_PACKETS {
+                    return Err(ProbeError::Protocol);
+                }
+            }
             _ => return Err(ProbeError::Protocol),
         }
     };
@@ -473,6 +488,7 @@ fn debian_release(banner: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn banner_versions() {
@@ -502,5 +518,93 @@ mod tests {
         assert!(packet(&[20; 3])[4] >= 4);
         let kex: Vec<String> = ["sntrup761x25519-sha512", "curve25519-sha256", "mlkem768x25519-sha256"].iter().map(|s| s.to_string()).collect();
         assert_eq!(preferred(&kex).unwrap().0, Method::MlkemX25519);
+    }
+
+    /// A loopback server that runs `on` for each of the next `n` connections.
+    /// It shuts down and drains before closing, because closing with unread
+    /// client bytes resets the connection and loses what it just sent.
+    fn local_server(n: usize, mut on: impl FnMut(&mut TcpStream) + Send + 'static) -> SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut c, _)) = l.accept() else { return };
+                on(&mut c);
+                let _ = c.shutdown(std::net::Shutdown::Write);
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                while c.read(&mut [0u8; 1024]).is_ok_and(|n| n > 0) {}
+            }
+        });
+        addr
+    }
+
+    fn kexinit(host_key: &str) -> Vec<u8> {
+        let mut p = vec![20u8];
+        p.extend_from_slice(&[0u8; 16]);
+        let lists = ["curve25519-sha256", host_key, "aes128-ctr", "aes128-ctr", "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""];
+        for l in lists {
+            put_string(&mut p, l.as_bytes());
+        }
+        p.extend_from_slice(&[0, 0, 0, 0, 0]);
+        p
+    }
+
+    fn row(ev: &Evidence, locator: &str) -> (bool, Reason) {
+        let c = ev.coverage.iter().find(|c| c.locator.contains(locator)).expect("coverage row");
+        (c.complete, c.reason)
+    }
+
+    #[test]
+    fn truncated_kexinit_on_reconnect_is_a_protocol_error() {
+        // Connection 1 is a valid KEXINIT; the reconnect for the second
+        // host-key type sends four payload bytes.
+        let mut first = true;
+        let addr = local_server(2, move |c| {
+            let _ = c.write_all(b"SSH-2.0-test\r\n");
+            let p = if first { kexinit("ssh-ed25519,rsa-sha2-512") } else { vec![20, 0, 0, 0] };
+            first = false;
+            let _ = c.write_all(&packet(&p));
+        });
+        let mut ev = Evidence::default();
+        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(2_000));
+        assert_eq!(row(&ev, "host key rsa-sha2-512"), (false, Reason::ProtocolError));
+    }
+
+    #[test]
+    fn ignore_flood_ends_the_key_exchange_promptly() {
+        let addr = local_server(1, |c| {
+            let _ = c.write_all(b"SSH-2.0-test\r\n");
+            let _ = c.write_all(&packet(&kexinit("ssh-ed25519")));
+            for _ in 0..200 {
+                // SSH_MSG_IGNORE, forever.
+                if c.write_all(&packet(&[2, 0])).is_err() {
+                    return;
+                }
+            }
+            // Hold the connection open: only the skip budget can end the read.
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let t = Instant::now();
+        let mut ev = Evidence::default();
+        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(2_000));
+        assert_eq!(row(&ev, "host key ssh-ed25519"), (false, Reason::ProtocolError));
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn slow_drip_banner_exceeds_the_handshake_deadline() {
+        let addr = local_server(1, |c| {
+            for _ in 0..40 {
+                if c.write_all(b"S").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let mut ev = Evidence::default();
+        probe_within("t", addr, Policy::embedded(), &mut Pacer::unpaced(), &mut ev, Duration::from_millis(300));
+        assert_eq!(row(&ev, &addr.to_string()), (false, Reason::Timeout));
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
     }
 }

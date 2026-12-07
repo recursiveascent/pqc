@@ -5,8 +5,8 @@
 //! cannot construct are probed with a raw ClientHello that stops at the
 //! server's first reply.
 
-use super::Pacer;
 use super::local::x509_key;
+use super::{Pacer, Timed};
 use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
@@ -123,6 +123,42 @@ struct Accepted {
 /// A failed row: its outcome, and the coverage reason if indeterminate.
 type Failed = (Outcome, Reason);
 
+/// The raw subject and issuer names a certificate carries.
+fn names(der: &CertificateDer<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (_, c) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    Some((c.subject().as_raw().to_vec(), c.issuer().as_raw().to_vec()))
+}
+
+/// Bindings for a peer's certificate list. RFC 8446 lets a server append
+/// certificates that are not on the validation path, so only the leaf and the
+/// certificates that issue it upward may claim acceptance; the rest stay
+/// merely presented.
+fn bindings(proved: bool, path_valid: bool, chain: &[Option<(Vec<u8>, Vec<u8>)>]) -> Vec<Binding> {
+    // Trace subject == current issuer from the leaf upward; `linked` also
+    // stops a cycle from looping.
+    let mut linked = vec![false; chain.len()];
+    if let Some(leaf) = linked.first_mut() {
+        *leaf = true;
+    }
+    let mut cur = 0;
+    while let Some(Some((_, issuer))) = chain.get(cur) {
+        match (1..chain.len()).find(|&j| !linked[j] && chain[j].as_ref().is_some_and(|(s, _)| s == issuer)) {
+            Some(j) => {
+                linked[j] = true;
+                cur = j;
+            }
+            None => break,
+        }
+    }
+    (0..chain.len())
+        .map(|i| match i {
+            0 if proved => Binding::ProvedPossession,
+            _ if path_valid && linked[i] => Binding::Accepted,
+            _ => Binding::Presented,
+        })
+        .collect()
+}
+
 fn group(code: u16) -> Option<&'static dyn SupportedKxGroup> {
     aws_lc_rs::ALL_KX_GROUPS.iter().copied().find(|g| u16::from(g.name()) == code)
 }
@@ -143,16 +179,19 @@ fn io_reason(e: &io::Error) -> Reason {
     }
 }
 
-fn connect(addr: SocketAddr) -> Result<TcpStream, Failed> {
+fn connect(addr: SocketAddr, limit: Duration) -> Result<Timed, Failed> {
     let fail = |e: io::Error| (Outcome::Indeterminate, io_reason(&e));
     let sock = TcpStream::connect_timeout(&addr, Duration::from_millis(LIMITS.connect_timeout_ms)).map_err(fail)?;
-    let t = Some(Duration::from_millis(LIMITS.handshake_timeout_ms));
-    sock.set_read_timeout(t).map_err(fail)?;
-    sock.set_write_timeout(t).map_err(fail)?;
-    Ok(sock)
+    Ok(Timed::new(sock, limit))
 }
 
-fn handshake(addr: SocketAddr, sni: &str, row: &Row, trust: Option<&Arc<WebPkiServerVerifier>>) -> Result<Accepted, Failed> {
+fn handshake(
+    addr: SocketAddr,
+    sni: &str,
+    row: &Row,
+    trust: Option<&Arc<WebPkiServerVerifier>>,
+    limit: Duration,
+) -> Result<Accepted, Failed> {
     const UNSUPPORTED: Failed = (Outcome::ClientUnsupported, Reason::ClientUnsupported);
     let base = aws_lc_rs::default_provider();
     let algs = base.signature_verification_algorithms;
@@ -179,7 +218,7 @@ fn handshake(addr: SocketAddr, sni: &str, row: &Row, trust: Option<&Arc<WebPkiSe
     let name = ServerName::try_from(sni.to_string()).map_err(|_| UNSUPPORTED)?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(|_| UNSUPPORTED)?;
 
-    let mut sock = connect(addr)?;
+    let mut sock = connect(addr, limit)?;
     while conn.is_handshaking() {
         if let Err(e) = conn.complete_io(&mut sock) {
             return Err(classify(e));
@@ -388,7 +427,7 @@ fn answer(raw: Raw, r: &mut impl Read) -> Result<Outcome, Reason> {
     }
 }
 
-fn raw_probe(addr: SocketAddr, sni: &str, raw: Raw) -> Result<Accepted, Failed> {
+fn raw_probe(addr: SocketAddr, sni: &str, raw: Raw, limit: Duration) -> Result<Accepted, Failed> {
     let mut nonce = [0u8; 64];
     aws_lc_rs::default_provider()
         .secure_random
@@ -396,7 +435,7 @@ fn raw_probe(addr: SocketAddr, sni: &str, raw: Raw) -> Result<Accepted, Failed> 
         .map_err(|_| (Outcome::ClientUnsupported, Reason::ClientUnsupported))?;
     let (random, session_id) = nonce.split_at(32);
     let hello = client_hello(raw, sni, random.try_into().unwrap(), session_id.try_into().unwrap());
-    let mut sock = connect(addr)?;
+    let mut sock = connect(addr, limit)?;
     sock.write_all(&hello).map_err(|e| (Outcome::Indeterminate, io_reason(&e)))?;
     match answer(raw, &mut sock) {
         Ok(Outcome::Accepted) => Ok(match raw {
@@ -471,6 +510,20 @@ fn rows(policy: &Policy) -> Vec<Row> {
 }
 
 pub(crate) fn probe(target: &str, addr: SocketAddr, sni: &str, policy: &Policy, pacer: &mut Pacer, ev: &mut Evidence) {
+    probe_within(target, addr, sni, policy, pacer, ev, Duration::from_millis(LIMITS.handshake_timeout_ms));
+}
+
+/// `probe` with an explicit total handshake budget, so tests need not wait
+/// out the production limit.
+pub(crate) fn probe_within(
+    target: &str,
+    addr: SocketAddr,
+    sni: &str,
+    policy: &Policy,
+    pacer: &mut Pacer,
+    ev: &mut Evidence,
+    limit: Duration,
+) {
     let loc = format!("{addr} sni={sni}");
     let ctx = context("tls-endpoint", &[&addr.to_string(), sni]);
     let mut seen_keys = BTreeSet::new();
@@ -479,12 +532,12 @@ pub(crate) fn probe(target: &str, addr: SocketAddr, sni: &str, policy: &Policy, 
         let row_loc = format!("{loc} {}", row.name);
         let outcome = if let Some(raw) = row.raw {
             pacer.wait();
-            raw_probe(addr, sni, raw)
+            raw_probe(addr, sni, raw, limit)
         } else if row.groups.as_ref().is_some_and(Vec::is_empty) {
             Err((Outcome::ClientUnsupported, Reason::ClientUnsupported))
         } else {
             pacer.wait();
-            handshake(addr, sni, &row, trust.as_ref())
+            handshake(addr, sni, &row, trust.as_ref(), limit)
         };
         match outcome {
             Ok(acc) => {
@@ -502,14 +555,11 @@ pub(crate) fn probe(target: &str, addr: SocketAddr, sni: &str, policy: &Policy, 
                 if let Some(g) = acc.group {
                     ev.observe(target, &ctx, &row_loc, Role::TlsKex, offer(Axis::Kex, policy.recognize("tls-group", &g.to_string())));
                 }
+                let chain: Vec<_> = acc.certs.iter().map(|d| names(d)).collect();
+                let link = bindings(acc.proved, acc.path_valid, &chain);
                 for (i, der) in acc.certs.iter().enumerate() {
                     let role = if i == 0 { Role::TlsLeaf } else { Role::TlsChain };
-                    let binding = match i {
-                        0 if acc.proved => Binding::ProvedPossession,
-                        // On a validated path a relying party accepts.
-                        1.. if acc.path_valid => Binding::Accepted,
-                        _ => Binding::Presented,
-                    };
+                    let binding = link[i];
                     match x509_key(policy, der) {
                         Some(k) => {
                             if seen_keys.insert((k.fingerprint.clone(), i == 0, binding.is_accepted())) {
@@ -655,5 +705,55 @@ mod tests {
         assert!(judge(Raw::Group(25), &record(22, &lying)).is_err());
         // Endless empty handshake records stop at the record budget.
         assert!(judge(Raw::Group(25), &record(22, &[]).repeat(20)).is_err());
+    }
+
+    #[test]
+    fn only_certificates_on_the_leaf_chain_are_accepted() {
+        let n = |s: &str, i: &str| Some((s.as_bytes().to_vec(), i.as_bytes().to_vec()));
+        // leaf is issued by "issuer", which is issued by "root"; `unrelated`
+        // is appended by the server and issues nothing.
+        let chain = vec![n("leaf", "issuer"), n("issuer", "root"), n("unrelated", "elsewhere")];
+        assert_eq!(bindings(false, true, &chain), vec![Binding::Accepted, Binding::Accepted, Binding::Presented]);
+        assert_eq!(bindings(false, false, &chain), vec![Binding::Presented; 3]);
+        assert_eq!(bindings(true, true, &chain), vec![Binding::ProvedPossession, Binding::Accepted, Binding::Presented]);
+    }
+
+    #[test]
+    fn real_peer_certificate_names_are_parsed_for_linking() {
+        let cert = |path: &str| CertificateDer::pem_file_iter(path).unwrap().next().unwrap().unwrap();
+        let leaf = cert("tests/fixtures/ecdsa-p256.crt");
+        let unrelated = cert("tests/fixtures/rsa3072.crt");
+        let chain: Vec<_> = [&leaf, &unrelated].iter().map(|d| names(d)).collect();
+        assert!(chain.iter().all(Option::is_some));
+        // Both are self-signed, so the appended certificate issues nothing.
+        assert_eq!(bindings(false, true, &chain), vec![Binding::Accepted, Binding::Presented]);
+    }
+
+    #[test]
+    fn slow_drip_peer_exceeds_the_handshake_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut c, _)) = l.accept() else { return };
+                std::thread::spawn(move || {
+                    // A plausible record header, then one body byte at a time.
+                    if c.write_all(&[22, 3, 1, 1, 0]).is_err() {
+                        return;
+                    }
+                    for _ in 0..40 {
+                        if c.write_all(&[7]).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        let limit = Duration::from_millis(300);
+        let t = std::time::Instant::now();
+        assert_eq!(raw_probe(addr, "example.com", Raw::Group(25), limit).err(), Some((Outcome::Indeterminate, Reason::Timeout)));
+        assert_eq!(handshake(addr, "example.com", &rows(Policy::embedded())[0], None, limit).err().map(|f| f.1), Some(Reason::Timeout));
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
     }
 }

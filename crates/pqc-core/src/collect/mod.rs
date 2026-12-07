@@ -9,15 +9,59 @@ pub(crate) mod webconf;
 use crate::evidence::{Check, Evidence, Reason, context};
 use crate::policy::Policy;
 use crate::scope::{Inventory, LIMITS, Plan, Transport};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// Read one SSH wire `string` and advance.
 pub(crate) fn read_string<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
-    let s = b.get(4..4 + len)?;
-    *b = &b[4 + len..];
+    // `4 + len` would overflow a 32-bit usize; split the body instead.
+    let (s, rest) = b.get(4..)?.split_at_checked(len)?;
+    *b = rest;
     Some(s)
+}
+
+/// Socket I/O bounded by one total deadline. A per-syscall socket timeout
+/// alone resets whenever a byte arrives, so a slow-drip or chatty peer could
+/// stretch a handshake past its limit indefinitely.
+pub(crate) struct Timed {
+    sock: TcpStream,
+    deadline: Instant,
+}
+
+impl Timed {
+    pub(crate) fn new(sock: TcpStream, limit: Duration) -> Timed {
+        Timed { sock, deadline: Instant::now() + limit }
+    }
+
+    /// Arm both socket timeouts with the time left; fail once it is spent.
+    fn arm(&mut self) -> io::Result<()> {
+        let rem = match self.deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+        };
+        self.sock.set_read_timeout(Some(rem))?;
+        self.sock.set_write_timeout(Some(rem))
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 /// Enforces the minimum interval between handshake starts.
@@ -95,4 +139,20 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
         }
     }
     ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_string_rejects_truncated_and_oversized_lengths() {
+        // A 32-bit length near usize::MAX must not overflow `4 + len`.
+        assert_eq!(read_string(&mut &[0xff, 0xff, 0xff, 0xff, 1, 2][..]), None);
+        assert_eq!(read_string(&mut &[0, 0, 0, 3, 1, 2][..]), None);
+        assert_eq!(read_string(&mut &[0, 0][..]), None);
+        let mut b: &[u8] = &[0, 0, 0, 2, 7, 8, 9];
+        assert_eq!(read_string(&mut b), Some(&[7u8, 8][..]));
+        assert_eq!(b, &[9]);
+    }
 }
