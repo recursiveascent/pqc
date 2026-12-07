@@ -3,8 +3,8 @@
 //! defaults are left to the live probe. Certificate files are read for their
 //! CERTIFICATE blocks only, and private key files are never opened.
 
-use super::local::{Served, io_reason, wipe, x509_key};
-use crate::evidence::{Axis, Binding, Check, Evidence, Facts, ObservationSource, Outcome, Reason, Role, context};
+use super::local::{LocalMeta, Served, io_reason, wipe, x509_key};
+use crate::evidence::{Axis, Binding, Check, Evidence, Facts, ObservationSource, Outcome, Reason, Role};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
 use crate::{H, sha256_hex};
@@ -106,9 +106,16 @@ pub(crate) fn discover() -> Vec<(Server, PathBuf)> {
 
 /// Record the TLS settings of one web server's configuration and its
 /// includes, returning the ports its TLS blocks claim. Envoy's TLS contexts
-/// are not matched to listeners, so it claims none.
-pub(crate) fn collect(target: &str, server: Server, path: &Path, policy: &Policy, ev: &mut Evidence) -> Vec<Served> {
-    let mut w = Walk { target, server, policy, ev, files: 0, served: vec![] };
+/// are not matched to listeners, so it claims none. Contexts go in `meta`.
+pub(crate) fn collect(
+    target: &str,
+    server: Server,
+    path: &Path,
+    policy: &Policy,
+    ev: &mut Evidence,
+    meta: &mut LocalMeta,
+) -> Vec<Served> {
+    let mut w = Walk { target, server, policy, ev, meta, files: 0, served: vec![] };
     w.config(path);
     w.served
 }
@@ -142,6 +149,7 @@ struct Walk<'a> {
     server: Server,
     policy: &'a Policy,
     ev: &'a mut Evidence,
+    meta: &'a mut LocalMeta,
     files: usize,
     served: Vec<Served>,
 }
@@ -192,7 +200,8 @@ impl Walk<'_> {
 
     fn cover(&mut self, path: &Path, check: Check, required: bool, complete: bool, reason: Reason) {
         let loc = path.to_string_lossy();
-        self.ev.cover(self.target, &context("file", &[&loc]), &loc, check, required, complete, reason);
+        let ctx = self.meta.context("file", &[&loc]);
+        self.ev.cover(self.target, &ctx, &loc, check, required, complete, reason);
     }
 
     /// Read one configuration file within the file budget.
@@ -279,7 +288,7 @@ impl Walk<'_> {
     fn site(&mut self, file: &Path, line: usize, t: &Tls, caddy_key_type: Option<&str>) {
         let f = file.to_string_lossy();
         let loc = format!("{f}:{line}");
-        let ctx = context("web-config", &[&f, &line.to_string()]);
+        let ctx = self.meta.context("web-config", &[&f, &line.to_string()]);
         for g in t.groups.iter().flatten() {
             let alg = self.policy.recognize("tls-group", group_code(g).unwrap_or(g));
             self.offer(&ctx, &loc, Role::TlsKex, Axis::Kex, alg);
@@ -1246,7 +1255,7 @@ fn redis(w: &mut Walk, path: &Path, dir: &Path, text: &str, depth: u32) {
 mod tests {
     use super::*;
     use crate::Profile;
-    use crate::evidence::Snapshot;
+    use crate::evidence::{Snapshot, context};
     use crate::policy::evaluate;
 
     const EC: &str = include_str!("../../tests/fixtures/ecdsa-p256.crt");
@@ -1264,7 +1273,7 @@ mod tests {
 
     fn run(server: Server, path: &Path) -> Evidence {
         let mut ev = Evidence::default();
-        collect("t", server, path, Policy::embedded(), &mut ev);
+        collect("t", server, path, Policy::embedded(), &mut ev, &mut LocalMeta::default());
         ev
     }
 

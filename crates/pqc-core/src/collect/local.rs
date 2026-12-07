@@ -55,12 +55,23 @@ pub struct LocalMeta {
     pub observations: BTreeMap<H, ObservationMeta>,
     /// `listener_index` is always `None` here: listeners are not known yet.
     pub service_bindings: Vec<ServiceBinding>,
+    /// The kind and parts behind each context hash in the evidence.
+    pub contexts: BTreeMap<H, (String, Vec<String>)>,
 }
 
 impl LocalMeta {
     pub(crate) fn extend(&mut self, other: LocalMeta) {
         self.observations.extend(other.observations);
         self.service_bindings.extend(other.service_bindings);
+        self.contexts.extend(other.contexts);
+    }
+
+    /// `evidence::context`, remembering what was hashed.
+    pub(crate) fn context(&mut self, kind: &str, parts: &[&str]) -> H {
+        let ctx = context(kind, parts);
+        let owned = || (kind.to_string(), parts.iter().map(|p| p.to_string()).collect());
+        self.contexts.entry(ctx.clone()).or_insert_with(owned);
+        ctx
     }
 
     /// Record observations whose keys are all public.
@@ -153,6 +164,10 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn context(&mut self, kind: &str, parts: &[&str]) -> H {
+        self.meta.context(kind, parts)
+    }
+
     /// Record an observation that is not of a key; see `key_obs`.
     fn observe(&mut self, ctx: &H, loc: &str, role: Role, facts: Facts) {
         self.observe_as(ctx, loc, role, facts, None);
@@ -176,7 +191,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     };
     let mut walks = vec![];
     for (p, trust) in spec.roots.iter().map(|p| (p, false)).chain(spec.trust_stores.iter().map(|p| (p, true))) {
-        let ctx = context("root", &[&p.to_string_lossy()]);
+        let ctx = c.context("root", &[&p.to_string_lossy()]);
         match fs::canonicalize(p) {
             Ok(canon) => {
                 c.ev.cover(target, &ctx, &p.to_string_lossy(), Check::RootRead, true, true, Reason::Ok);
@@ -200,10 +215,12 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         ssh_g(&mut c, p);
     }
     if let Some(text) = &spec.sshd_t_inline {
-        sshd_t_text(&mut c, &context("sshd-t", &[SSHD_T_LOCATOR]), SSHD_T_LOCATOR, text);
+        let ctx = c.context("sshd-t", &[SSHD_T_LOCATOR]);
+        sshd_t_text(&mut c, &ctx, SSHD_T_LOCATOR, text);
     }
     if let Some(text) = &spec.ssh_g_inline {
-        ssh_g_text(&mut c, &context("ssh-g", &[SSH_G_LOCATOR]), SSH_G_LOCATOR, text);
+        let ctx = c.context("ssh-g", &[SSH_G_LOCATOR]);
+        ssh_g_text(&mut c, &ctx, SSH_G_LOCATOR, text);
     }
     for p in &spec.wireguard {
         wireguard(&mut c, p);
@@ -219,7 +236,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     }
     for w in &spec.web {
         let (observed, covered) = (c.ev.observations.len(), c.ev.coverage.len());
-        let served = super::webconf::collect(target, w.server, &w.config, policy, c.ev);
+        let served = super::webconf::collect(target, w.server, &w.config, policy, c.ev, &mut c.meta);
         let source = w.server.source();
         c.meta.record_public(source, &c.ev.observations[observed..]);
         let complete = !c.ev.coverage[covered..].iter().any(Coverage::gap);
@@ -227,7 +244,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     }
     if spec.tailscale || spec.tailscale_version.is_some() {
         c.source = ObservationSource::VpnTailscale;
-        let ctx = context("tailscale", &[]);
+        let ctx = c.context("tailscale", &[]);
         if let Some(version) = &spec.tailscale_version {
             c.observe(&ctx, "tailscale", Role::Software, Facts::software(
                 SoftwareProduct::Tailscale,
@@ -277,7 +294,7 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         && !spec.tailscale
         && spec.tailscale_version.is_none();
     if empty {
-        let ctx = context("local-scope", &[target]);
+        let ctx = c.context("local-scope", &[target]);
         c.ev.cover(target, &ctx, target, Check::Scope, true, false, Reason::NothingToExamine);
     }
     let mut meta = c.meta;
@@ -322,7 +339,7 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
 
 fn explicit_authorized_keys(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
-    let ctx = context("file", &[&loc]);
+    let ctx = c.context("file", &[&loc]);
     match read_bounded(path) {
         Ok(text) => {
             authorized_keys(c, &ctx, &loc, &text);
@@ -353,7 +370,7 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
         let real = match fs::canonicalize(&path) {
             Ok(r) if c.roots.iter().any(|root| r.starts_with(root)) => r,
             _ => {
-                let ctx = context("file", &[&path.to_string_lossy()]);
+                let ctx = c.context("file", &[&path.to_string_lossy()]);
                 c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::Scope, false, false, Reason::ScopeDenied);
                 continue;
             }
@@ -363,7 +380,7 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
             if depth >= LIMITS.max_depth {
                 continue;
             }
-            let ctx = context("file", &[&path.to_string_lossy()]);
+            let ctx = c.context("file", &[&path.to_string_lossy()]);
             let Ok(rd) = fs::read_dir(&real) else {
                 let required = trust_set.is_some();
                 c.ev.cover(c.target, &ctx, &path.to_string_lossy(), Check::FileRead, required, false, Reason::AccessDenied);
@@ -376,7 +393,7 @@ fn walk(c: &mut Ctx, root: &Path, trust_set: Option<&H>) {
         } else if meta.is_file() {
             files += 1;
             if files > LIMITS.max_files_per_root {
-                let ctx = context("root", &[&root.to_string_lossy()]);
+                let ctx = c.context("root", &[&root.to_string_lossy()]);
                 c.ev.cover(c.target, &ctx, &root.to_string_lossy(), Check::RootRead, true, false, Reason::BudgetExhausted);
                 return;
             }
@@ -391,7 +408,7 @@ const KNOWN_HOSTS: &[&str] = &["known_hosts", "known_hosts2", "ssh_known_hosts"]
 fn file(c: &mut Ctx, path: &Path, trust_set: Option<&H>) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let loc = path.to_string_lossy().into_owned();
-    let ctx = context("file", &[&loc]);
+    let ctx = c.context("file", &[&loc]);
     let acceptance = trust_set.is_some() || AUTHORIZED.contains(&name.as_str()) || KNOWN_HOSTS.contains(&name.as_str());
     let mut bytes = match read_verified(path) {
         Ok(b) => b,
@@ -702,7 +719,7 @@ fn certificates(
 /// A file of captured `sshd -T` output.
 fn sshd_t(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
-    let ctx = context("sshd-t", &[&loc]);
+    let ctx = c.context("sshd-t", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
@@ -755,7 +772,7 @@ fn sshd_t_text(c: &mut Ctx, ctx: &H, loc: &str, text: &str) {
     for key in host_keys {
         let pubpath = PathBuf::from(format!("{}.pub", key.display()));
         let ploc = pubpath.to_string_lossy().into_owned();
-        let pctx = context("file", &[&ploc]);
+        let pctx = c.context("file", &[&ploc]);
         let in_scope = fs::canonicalize(&pubpath).is_ok_and(|p| c.roots.iter().any(|r| p.starts_with(r)));
         if !in_scope {
             c.ev.cover(c.target, &pctx, &ploc, Check::FileRead, true, false, Reason::ScopeDenied);
@@ -779,7 +796,7 @@ fn sshd_t_text(c: &mut Ctx, ctx: &H, loc: &str, text: &str) {
 /// CA keys sshd accepts as signers of user certificates.
 fn user_ca(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
-    let ctx = context("file", &[&loc]);
+    let ctx = c.context("file", &[&loc]);
     match read_bounded(path) {
         Ok(text) => {
             c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
@@ -798,7 +815,7 @@ fn user_ca(c: &mut Ctx, path: &Path) {
 /// A file of captured `ssh -G` output.
 fn ssh_g(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
-    let ctx = context("ssh-G", &[&loc]);
+    let ctx = c.context("ssh-G", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
@@ -879,7 +896,7 @@ fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
 fn wireguard(c: &mut Ctx, path: &Path) {
     c.source = ObservationSource::VpnWireguard;
     let loc = path.to_string_lossy().into_owned();
-    let fctx = context("file", &[&loc]);
+    let fctx = c.context("file", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
@@ -902,7 +919,7 @@ fn wireguard(c: &mut Ctx, path: &Path) {
     wipe(&mut text.into_bytes());
     for (n, psk) in peers {
         let lloc = format!("{loc}:{n}");
-        let ctx = context("wireguard-peer", &[&lloc]);
+        let ctx = c.context("wireguard-peer", &[&lloc]);
         let alg = c.policy.recognize("vpn-kex", if psk { "wireguard-psk" } else { "wireguard" });
         c.observe(&ctx, &lloc, Role::VpnKex, Facts::Offer {
             row: "wireguard".into(),
@@ -928,7 +945,7 @@ fn offer(c: &mut Ctx, ctx: &H, loc: &str, role: Role, axis: Axis, alg: String) {
 fn openvpn(c: &mut Ctx, path: &Path) {
     c.source = ObservationSource::VpnOpenvpn;
     let loc = path.to_string_lossy().into_owned();
-    let fctx = context("openvpn", &[&loc]);
+    let fctx = c.context("openvpn", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
@@ -1159,7 +1176,7 @@ fn strongswan_proposal_kex(proposal: &str) -> Vec<&'static str> {
 fn strongswan(c: &mut Ctx, path: &Path) {
     c.source = ObservationSource::VpnStrongswan;
     let loc = path.to_string_lossy().into_owned();
-    let fctx = context("strongswan", &[&loc]);
+    let fctx = c.context("strongswan", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
@@ -1177,7 +1194,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
         match key.as_str() {
             "proposals" | "ike" | "esp" => {
                 let lloc = format!("{loc}:{line_no}");
-                let pctx = context("strongswan-proposal", &[&lloc]);
+                let pctx = c.context("strongswan-proposal", &[&lloc]);
                 for prop in val.split(',') {
                     for id in strongswan_proposal_kex(prop) {
                         let alg = c.policy.recognize("vpn-kex", id);
@@ -1224,7 +1241,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
 fn git_config(c: &mut Ctx, path: &Path) {
     c.source = ObservationSource::GitSigning;
     let loc = path.to_string_lossy().into_owned();
-    let fctx = context("git-config", &[&loc]);
+    let fctx = c.context("git-config", &[&loc]);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {

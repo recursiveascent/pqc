@@ -3,6 +3,7 @@
 //! report; otherwise (or with `--json`) one versioned JSON response on
 //! stdout. Progress and diagnostics go to stderr.
 
+use pqc_core::bundle::collect_local_bundle;
 use pqc_core::evidence::Snapshot;
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
@@ -19,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SKILL: &str = include_str!("../../../skills/pqc/SKILL.md");
 
-const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict]
+const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict] [--host NAME]
 
   Checks this machine (SSH keys and server, authorized_keys, known_hosts,
   trust store) and any hosts you name. Only name hosts you own or are
@@ -28,12 +29,13 @@ const USAGE: &str = "usage: pqc [HOST[:PORT] ...] [--profile PROFILE] [--json] [
 
   Exit 0 when nothing you can fix now fails. Items waiting on others (servers
   pinned in known_hosts, trust-store roots) do not fail the exit code unless
-  --strict is given.
+  --strict is given. --host names this machine, instead of its hostname.
 
 advanced: pqc [--db PATH] COMMAND
-  check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict]
+  check    [HOST[:PORT] ...] [--profile PROFILE] [--json] [--html FILE] [--strict] [--host NAME]
   report   [--snapshot N] [--profile PROFILE] [--strict] [--as-of UNIX_SECONDS] [--output FILE]
   prompt   [ISSUE_NUM ...] [--auto] [--snapshot N] [--profile PROFILE]
+  collect  [--host NAME]   print what this machine holds as a bundle for import elsewhere; saves nothing
   scan     --inventory FILE|@HASH [--target ID] [--active] [--profile PROFILE] [--request-id ID]
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
@@ -229,7 +231,7 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         }
         i += 2;
     }
-    const COMMANDS: &[&str] = &["check", "report", "prompt", "scan", "evaluate", "show", "diff", "decision", "packet"];
+    const COMMANDS: &[&str] = &["check", "collect", "report", "prompt", "scan", "evaluate", "show", "diff", "decision", "packet"];
     if matches!(raw.get(i).map(String::as_str), Some("help" | "-h" | "--help")) {
         eprintln!("{USAGE}");
         std::process::exit(0);
@@ -262,6 +264,9 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         _ => ("check".to_string(), &raw[i..]),
     };
     let result = (|| {
+        if op == "collect" {
+            return collect_cmd(rest);
+        }
         let db = match db {
             Some(p) => p,
             None => state_dir()?.join("pqc.db"),
@@ -520,7 +525,8 @@ fn target_labels(snapshot: &Snapshot) -> Vec<String> {
 }
 
 fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--profile", "--json", "--strict", "--html"])?;
+    let a = Args::parse(raw, &["--profile", "--json", "--strict", "--html", "--host"])?;
+    let host = host_override(&a)?;
     let profile = match a.get("--profile") {
         Some(p) => parse_profile(p, "--profile")?,
         None => Profile::ImmediateHybrid,
@@ -543,7 +549,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let _lock = acquire_lock(db)?;
 
     eprintln!("pqc: looking at this machine…");
-    let mut disc = discover::this_machine();
+    let mut disc = discover::this_machine_as(host).1;
     for (arg, label) in &hosts {
         eprintln!("pqc: looking up {label}…");
         for t in discover::named(arg, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
@@ -614,6 +620,35 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         data: json!({"report": rep, "gate": gate, "since_last": since, "notes": disc.notes, "assessment": assessment, "agent_prompt": agent_prompt}),
         meta: Meta { snapshot_id: Some(id), captured_at: Some(captured_at), as_of: Some(captured_at), request_id: Some(request_id) },
         text,
+    })
+}
+
+/// The name to give this machine. Discovery falls back to the hostname if it
+/// is invalid, so check it first.
+fn host_override(a: &Args) -> Result<Option<&str>, Fail> {
+    match a.get("--host") {
+        Some(h) if !pqc_core::valid_host_id(h) => {
+            Err(bad_field("--host", "use 1-32 lowercase letters, digits and single hyphens, not starting with this-machine"))
+        }
+        h => Ok(h),
+    }
+}
+
+fn collect_cmd(raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--host"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "collect takes no positional arguments"));
+    }
+    let host = host_override(&a)?;
+    eprintln!("pqc: looking at this machine…");
+    let captured_at = now();
+    let bundle = collect_local_bundle(host, captured_at)
+        .map_err(|e| Fail { code: e.code, exit: 5, retryable: false, field: None, detail: e.detail })?;
+    Ok(Ok_ {
+        data: serde_json::to_value(&bundle).expect("serializable"),
+        exit: 0,
+        meta: Meta { captured_at: Some(captured_at), ..Meta::default() },
+        text: None,
     })
 }
 
@@ -1404,6 +1439,41 @@ mod tests {
         assert_eq!(host_label("example.com:8443").unwrap(), "example.com:8443");
         assert_eq!(host_label("ssh://git@example.com/repo").unwrap(), "example.com");
         assert_eq!(host_label("*.example.com").unwrap_err().code, "HOST_UNREACHABLE");
+    }
+
+    /// An invalid name would otherwise silently become the OS hostname.
+    #[test]
+    fn host_names_are_validated_before_anything_runs() {
+        let dir = temp_dir("host-flag");
+        let db = dir.join("state").join("pqc.db");
+        for bad in ["", "this-machine", "Web1", "a--b", "web1.example.org"] {
+            for cmd in [&["collect"][..], &["check"], &[]] {
+                let mut args = vec!["--db".to_string(), db.display().to_string()];
+                args.extend(cmd.iter().chain(&["--host", bad]).map(|s| s.to_string()));
+                let err = run(&args).1.err().expect("invalid host name fails");
+                assert_eq!((err.code, err.exit, err.field), ("INVALID_REQUEST", 2, Some("--host")), "{cmd:?} {bad:?}");
+                assert!(!db.exists() && !db.with_file_name("acquire.lock").exists());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_never_touches_the_state_directory() {
+        let dir = temp_dir("collect-state");
+        let db = dir.join("state").join("pqc.db");
+        let run = |extra: &[&str]| {
+            let mut args = vec!["--db".to_string(), db.display().to_string(), "collect".into()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let (op, res) = run(&args);
+            assert_eq!(op, "collect");
+            res.err().expect("bad arguments fail").code
+        };
+        assert_eq!(run(&["web1.invalid"]), "USAGE");
+        assert_eq!(run(&["--html", "x"]), "UNKNOWN_FLAG");
+        assert_eq!(run(&["--host", "a--b"]), "INVALID_REQUEST");
+        assert!(!db.parent().unwrap().exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

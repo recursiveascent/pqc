@@ -6,7 +6,7 @@ pub(crate) mod ssh;
 mod tls;
 pub(crate) mod webconf;
 
-use crate::evidence::{Check, Evidence, ObservationSource, Reason, context};
+use crate::evidence::{Check, Evidence, ObservationSource, Reason};
 use crate::policy::Policy;
 use crate::scope::{Inventory, LIMITS, Plan, Transport};
 use local::LocalMeta;
@@ -113,7 +113,7 @@ pub fn run_with_meta(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &m
         }
         let Some(ep) = t.endpoint.as_ref().filter(|_| plan.active) else { continue };
         let sni = ep.sni.as_deref().unwrap_or(&ep.host);
-        let scope_ctx = context("endpoint-scope", &[&ep.host, &ep.port.to_string()]);
+        let scope_ctx = meta.context("endpoint-scope", &[&ep.host, &ep.port.to_string()]);
         let locator = format!("{}:{}", ep.host, ep.port);
         let ips: Vec<IpAddr> = match ep.host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
@@ -142,8 +142,14 @@ pub fn run_with_meta(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &m
             let pacer = if crate::discover::is_own_listener(t) { &mut own } else { &mut pacer };
             let first = ev.observations.len();
             match ep.transport {
-                Transport::Ssh => ssh::probe(&t.id, addr, policy, pacer, &mut ev),
-                Transport::Tls => tls::probe(&t.id, addr, sni, policy, pacer, &mut ev),
+                Transport::Ssh => {
+                    meta.context("ssh-endpoint", &[&addr.to_string()]);
+                    ssh::probe(&t.id, addr, policy, pacer, &mut ev);
+                }
+                Transport::Tls => {
+                    meta.context("tls-endpoint", &[&addr.to_string(), sni]);
+                    tls::probe(&t.id, addr, sni, policy, pacer, &mut ev);
+                }
             }
             meta.record_public(ObservationSource::ListenerProbe, &ev.observations[first..]);
         }

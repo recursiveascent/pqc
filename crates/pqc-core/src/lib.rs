@@ -4,6 +4,7 @@
 //! (`policy::evaluate`), disposition, diffing and packet rendering are pure
 //! functions of that snapshot plus the embedded policy bundle.
 
+pub mod bundle;
 pub mod collect;
 pub mod discover;
 pub mod evidence;
