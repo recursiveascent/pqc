@@ -16,6 +16,7 @@ pub mod policy;
 pub mod report;
 pub mod scope;
 pub mod store;
+pub mod vantage_drift;
 pub mod verify_release;
 
 use serde::{Deserialize, Serialize};
