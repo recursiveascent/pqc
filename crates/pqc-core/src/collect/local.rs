@@ -2021,7 +2021,7 @@ mod tests {
         let a = evaluate(&snap, p, Profile::ImmediateHybrid);
         assert!(a.findings.iter().any(|f| f.rule == "PQ_SILENT_FALLBACK"));
         let r = crate::report::report(&snap, &a);
-        assert!(r.issues.iter().any(|i| i.title.contains("2 active peers")));
+        assert!(r.issues.iter().any(|i| i.details.iter().any(|d| d.contains("2 active peers"))));
 
         // OpenPGP v6 packets (RFC 9980 alg 30 ML-DSA-65+Ed25519 and alg 27 Ed25519).
         let pgp_dir = d.join("pgp");

@@ -1,12 +1,14 @@
 //! Operator-facing report: findings grouped into issues with plain-language
-//! titles and fix steps. Pure function of snapshot + assessment + gate.
+//! titles and fix steps. Except for `report`, which looks up facts about the
+//! machine it runs on, everything here is a pure function of its arguments.
 //! Text here contains only local paths, operator-named hosts, and catalog
 //! algorithm names; no remote-supplied strings are stored anywhere.
 
-use crate::discover::is_own_listener;
-use crate::evidence::{Binding, Facts, Reason, Role, Snapshot};
+use crate::discover::{self, LEGACY_LOCAL_ID, is_legacy_local, is_own_listener};
+use crate::evidence::{Binding, Facts, HostFacts, InitSystem, ObservationSource, OsKind, Reason, Role, Snapshot};
 pub use crate::html::{HtmlOptions, SinceLast, render_html};
 use crate::policy::{Assessment, Finding, Gate, blocks};
+use crate::scope::{Mode, Target};
 use crate::{H, Profile, Tier, Verdict};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -57,6 +59,9 @@ pub enum Domain {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Issue {
+    /// What was grouped; not part of the JSON contract.
+    #[serde(skip)]
+    pub kind: Kind,
     pub category: Category,
     pub remediation: Remediation,
     pub domain: Domain,
@@ -88,6 +93,11 @@ impl Issue {
         any(&gate.accepted) && !any(&gate.open) && !any(&gate.expired) && !any(&gate.external)
     }
 
+    /// Worst first: the order of `Report.issues`.
+    pub(crate) fn order(&self) -> impl Ord + '_ {
+        (self.section(), self.category, rank(self.severity), self.conditional, &self.title)
+    }
+
     /// Top-level report section, matching `Report.issues` sort order.
     pub fn section(&self) -> Section {
         match self.category {
@@ -112,8 +122,10 @@ pub struct Report {
     pub ok: usize,
 }
 
+/// What an issue is about. Findings of one kind are one issue. The string is
+/// the server's label or the file.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
-enum Kind {
+pub enum Kind {
     SshKex(String),
     SshHostKeys(String),
     SshUserKeyTypes(String),
@@ -135,6 +147,109 @@ enum Kind {
     GitSigning(String),
     OpenPgp(String),
     Tailscale,
+}
+
+impl Kind {
+    /// Whether hosts with the same title and fix steps share one fleet issue.
+    /// The rest concern one host's own files.
+    pub fn is_collapse_eligible(&self) -> bool {
+        match self {
+            Kind::SshKex(_)
+            | Kind::SshHostKeys(_)
+            | Kind::SshUserKeyTypes(_)
+            | Kind::SshClient
+            | Kind::TlsKex(_)
+            | Kind::TlsCert(_)
+            | Kind::Tailscale => true,
+            Kind::AuthorizedKeys(_)
+            | Kind::KnownHosts(_)
+            | Kind::TrustStore(_)
+            | Kind::Certificates
+            | Kind::WebConfig(_)
+            | Kind::WireGuard(_)
+            | Kind::OpenVpn(_)
+            | Kind::StrongSwan(_)
+            | Kind::UserCa(_)
+            | Kind::AgeKeys(_)
+            | Kind::GitSigning(_)
+            | Kind::OpenPgp(_)
+            | Kind::OwnKeys
+            | Kind::HostKeyFiles => false,
+        }
+    }
+
+    /// Name of the variant, and the server label or file it holds. Fleet issue
+    /// IDs are built from these, so renaming a tag changes them.
+    pub(crate) fn parts(&self) -> (&'static str, &str) {
+        match self {
+            Kind::SshKex(s) => ("ssh-kex", s),
+            Kind::SshHostKeys(s) => ("ssh-host-keys", s),
+            Kind::SshUserKeyTypes(s) => ("ssh-user-key-types", s),
+            Kind::AuthorizedKeys(s) => ("authorized-keys", s),
+            Kind::OwnKeys => ("own-keys", ""),
+            Kind::HostKeyFiles => ("host-key-files", ""),
+            Kind::KnownHosts(s) => ("known-hosts", s),
+            Kind::TrustStore(s) => ("trust-store", s),
+            Kind::Certificates => ("certificates", ""),
+            Kind::TlsKex(s) => ("tls-kex", s),
+            Kind::TlsCert(s) => ("tls-cert", s),
+            Kind::WebConfig(s) => ("web-config", s),
+            Kind::SshClient => ("ssh-client", ""),
+            Kind::UserCa(s) => ("user-ca", s),
+            Kind::AgeKeys(s) => ("age-keys", s),
+            Kind::WireGuard(s) => ("wireguard", s),
+            Kind::OpenVpn(s) => ("openvpn", s),
+            Kind::StrongSwan(s) => ("strongswan", s),
+            Kind::GitSigning(s) => ("git-signing", s),
+            Kind::OpenPgp(s) => ("openpgp", s),
+            Kind::Tailscale => ("tailscale", ""),
+        }
+    }
+}
+
+/// What a report is made from, besides the assessment.
+struct View<'a> {
+    snapshot: &'a Snapshot,
+    /// The host the snapshot describes.
+    facts: &'a HostFacts,
+    /// What each observation came from, by ID, if recorded.
+    sources: Option<&'a BTreeMap<H, ObservationSource>>,
+}
+
+impl View<'_> {
+    fn target(&self, id: &str) -> Option<&Target> {
+        self.snapshot.targets.iter().find(|t| t.id == id)
+    }
+
+    /// Whether a target is the examined host, one of its listeners or one of
+    /// its rostered probe endpoints, rather than another machine it reached
+    /// over the network.
+    fn on_host(&self, target: &str) -> bool {
+        target.starts_with(&format!("{}--probe-", self.facts.hostname))
+            || self
+                .target(target)
+                .is_none_or(|t| t.endpoint.is_none() || t.modes.contains(&Mode::Imported) || is_own_listener(t))
+    }
+
+    fn host_label(&self, target: &str, with_port: bool) -> String {
+        let name = hostname(self.facts);
+        let Some(e) = self.target(target).and_then(|t| t.endpoint.as_ref()) else { return name };
+        if !self.on_host(target) {
+            return if with_port { format!("{}:{}", e.host, e.port) } else { e.host.clone() };
+        }
+        let loopback = e.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        match (with_port, loopback) {
+            (true, true) => format!("{name} (port {})", e.port),
+            (true, false) => format!("{name} ({}:{})", e.host, e.port),
+            (false, true) => name,
+            (false, false) => format!("{name} ({})", e.host),
+        }
+    }
+}
+
+/// The host's name for display. Machines had none in legacy snapshots.
+fn hostname(facts: &HostFacts) -> String {
+    if facts.hostname == LEGACY_LOCAL_ID { "this machine".into() } else { sanitize_path(&facts.hostname) }
 }
 
 /// Catalog id → name an operator types into a config file.
@@ -289,33 +404,18 @@ pub(crate) fn sanitize_path(p: &str) -> String {
     p.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
-fn tilde(path: &str) -> String {
+/// A path with the examined host's home directory as `~`.
+fn tilde(path: &str, facts: &HostFacts) -> String {
     let path = sanitize_path(path);
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
+    let home = facts.home_dir.as_deref().unwrap_or_default().trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
         _ => path,
     }
 }
 
-fn host_label(snapshot: &Snapshot, target: &str, with_port: bool) -> String {
-    let t = snapshot.targets.iter().find(|t| t.id == target);
-    match t.and_then(|t| t.endpoint.as_ref()) {
-        None => "this machine".into(),
-        Some(e) if t.is_some_and(is_own_listener) => {
-            let loopback = e.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            match (with_port, loopback) {
-                (true, true) => format!("this machine (port {})", e.port),
-                (true, false) => format!("this machine ({}:{})", e.host, e.port),
-                (false, true) => "this machine".into(),
-                (false, false) => format!("this machine ({})", e.host),
-            }
-        }
-        Some(e) if with_port => format!("{}:{}", e.host, e.port),
-        Some(e) => e.host.clone(),
-    }
-}
-
-fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
+fn kind(f: &Finding, view: &View) -> Option<Kind> {
+    let snapshot = view.snapshot;
     let first_obs = f.evidence.first().and_then(|id| snapshot.observations.iter().find(|o| &o.id == id));
     let is_key = matches!(first_obs.map(|o| &o.facts), Some(Facts::Key { .. }));
     let row = first_obs.and_then(|o| match &o.facts {
@@ -323,18 +423,21 @@ fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
         _ => None,
     });
     let file = file_of(&f.locator);
+    // Certificate observations have no row, so their recorded source decides.
+    // Snapshots without one have the paths in the local spec.
     let is_openvpn = row == Some("openvpn")
+        || view.sources.is_some_and(|s| f.evidence.iter().any(|id| s.get(id) == Some(&ObservationSource::VpnOpenvpn)))
         || snapshot
             .targets
             .iter()
             .any(|t| t.local.as_ref().is_some_and(|l| l.openvpn.iter().any(|p| p.to_string_lossy() == file)));
     let unknown = f.verdict == Verdict::Unknown;
     Some(match f.role {
-        Role::SshKex => Kind::SshKex(host_label(snapshot, &f.target, false)),
+        Role::SshKex => Kind::SshKex(view.host_label(&f.target, false)),
         Role::SshHostKey if unknown && f.conditional_severity.is_some() => Kind::HostKeyFiles,
-        Role::SshHostKey => Kind::SshHostKeys(host_label(snapshot, &f.target, false)),
+        Role::SshHostKey => Kind::SshHostKeys(view.host_label(&f.target, false)),
         Role::SshUserAuth if is_key => Kind::AuthorizedKeys(file.to_string()),
-        Role::SshUserAuth => Kind::SshUserKeyTypes(host_label(snapshot, &f.target, false)),
+        Role::SshUserAuth => Kind::SshUserKeyTypes(view.host_label(&f.target, false)),
         Role::SshClientKey => Kind::OwnKeys,
         Role::SshKnownHost | Role::SshHostCa => Kind::KnownHosts(file.to_string()),
         Role::X509Anchor => Kind::TrustStore(file.to_string()),
@@ -343,8 +446,8 @@ fn kind(f: &Finding, snapshot: &Snapshot) -> Option<Kind> {
         Role::TlsKex | Role::TlsVersion | Role::TlsLeaf | Role::TlsChain if f.locator.starts_with('/') => {
             if is_openvpn { Kind::OpenVpn(file.to_string()) } else { Kind::WebConfig(file.to_string()) }
         }
-        Role::TlsKex | Role::TlsVersion => Kind::TlsKex(host_label(snapshot, &f.target, true)),
-        Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(host_label(snapshot, &f.target, true)),
+        Role::TlsKex | Role::TlsVersion => Kind::TlsKex(view.host_label(&f.target, true)),
+        Role::TlsLeaf | Role::TlsChain => Kind::TlsCert(view.host_label(&f.target, true)),
         Role::SshClientKex => Kind::SshClient,
         Role::SshUserCa => Kind::UserCa(file.to_string()),
         Role::FileEncryptionKey => Kind::AgeKeys(file.to_string()),
@@ -516,18 +619,24 @@ const SSHD_CONFIG: &str = "/etc/ssh/sshd_config, above any `Include` or `Match` 
 
 const SECOND_LOGIN: &str = "Confirm that you can log in from a second terminal.";
 
-/// Step that validates sshd's configuration and restarts it.
-fn test_and_restart(label: &str) -> String {
-    if !label.starts_with("this machine") {
-        format!("{}\nThen restart sshd.", fence("On the server, test the config:", "sudo sshd -t"))
-    } else if cfg!(target_os = "macos") {
-        fence("Test the config and restart sshd:", "sudo sshd -t && sudo launchctl kickstart -k system/com.openssh.sshd")
-    } else {
-        format!(
-            "{}\nThe unit is named `sshd` on some distributions.",
-            fence("Test the config and restart sshd:", "sudo sshd -t && sudo systemctl restart ssh")
-        )
+/// Step that validates sshd's configuration and restarts it, with commands
+/// for `host`, or without if sshd runs on some other machine.
+fn test_and_restart(host: Option<&HostFacts>) -> String {
+    let command = match host.map(|h| (h.os, h.init_system)) {
+        Some((OsKind::Macos, _) | (_, InitSystem::Launchd)) => "sudo sshd -t && sudo launchctl kickstart -k system/com.openssh.sshd",
+        // OpenBSD has doas, not sudo.
+        Some((OsKind::Openbsd, _)) => "doas sshd -t && doas rcctl restart sshd",
+        Some((_, InitSystem::Systemd)) => "sudo sshd -t && sudo systemctl restart ssh",
+        Some((_, InitSystem::Openrc)) => "sudo sshd -t && sudo rc-service sshd restart",
+        Some((_, InitSystem::BsdRc)) => "sudo sshd -t && sudo service sshd restart",
+        Some((_, InitSystem::Unknown)) => return format!("{}\nThen restart sshd.", fence("Test the config:", "sudo sshd -t")),
+        None => return format!("{}\nThen restart sshd.", fence("On the server, test the config:", "sudo sshd -t")),
+    };
+    let mut step = fence("Test the config and restart sshd:", command);
+    if command.contains("systemctl") {
+        step.push_str("\nThe unit is named `sshd` on some distributions.");
     }
+    step
 }
 
 /// `Facts::Offer.row` values that name a web server, proxy, or datastore config.
@@ -595,13 +704,14 @@ fn tls_step(server: Option<&str>, profile: Profile, tls13_only: bool) -> String 
 }
 
 /// Step that validates a server's configuration and reloads it.
-fn test_and_reload(server: Option<&str>) -> String {
+fn test_and_reload(server: Option<&str>, facts: &HostFacts) -> String {
     match server {
         Some("nginx") => fence("Test the config and reload:", "sudo nginx -t && sudo nginx -s reload"),
         Some("apache") => fence("Test the config and reload:", "sudo apachectl configtest && sudo apachectl graceful"),
         Some("caddy") => "Test the config with `caddy validate`, then reload Caddy.".into(),
         Some("haproxy") => "Test the config with `haproxy -c -f <config>`, then reload HAProxy.".into(),
         Some("envoy") => "Validate with `envoy --mode validate -c <config>`, then reload Envoy.".into(),
+        Some("postgres") if facts.init_system != InitSystem::Systemd => "Reload PostgreSQL (`SELECT pg_reload_conf();`).".into(),
         Some("postgres") => "Reload PostgreSQL (`SELECT pg_reload_conf();` or `systemctl reload postgresql`).".into(),
         Some("redis") => "Reload Redis TLS config or restart the Redis service.".into(),
         _ => "Test the config (`nginx -t`, `caddy validate`, `haproxy -c -f <config>` or `apachectl configtest`), then reload.".into(),
@@ -695,7 +805,10 @@ struct Text {
     fix: Vec<String>,
 }
 
-fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) -> Issue {
+fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, view: &View) -> Issue {
+    let View { snapshot, facts, .. } = *view;
+    let tilde = |path: &str| tilde(path, facts);
+    let sshd_host = fs.iter().any(|f| view.on_host(&f.target)).then_some(facts);
     let weak = weak_list(fs, profile);
     let text = match kind {
         Kind::SshKex(label) => {
@@ -722,8 +835,9 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             }
             let mut fix = vec![];
             if upgrade {
-                let host = fs.first().map(|f| f.target.as_str()).unwrap_or_default();
-                fix.push(match debian(snapshot, host) {
+                // Only a listener's target reports its release, and which
+                // target's finding comes first is arbitrary.
+                fix.push(match fs.iter().find_map(|f| debian(snapshot, &f.target)) {
                     Some(n) if n <= 12 => format!("This server runs Debian {n}, whose OpenSSH predates ML-KEM. Upgrade to Debian 13 (trixie) or later for {target}."),
                     _ => format!("Upgrade OpenSSH to 9.9 or later. This server does not offer {target}."),
                 });
@@ -734,7 +848,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             } else {
                 fix.push(fence(&format!("Set in {SSHD_CONFIG}:"), &format!("KexAlgorithms {target}")));
             }
-            fix.push(test_and_restart(label));
+            fix.push(test_and_restart(sshd_host));
             fix.push(SECOND_LOGIN.into());
             let clients = match profile {
                 Profile::ImmediateHybrid => "Clients older than OpenSSH 9.9 will not connect.",
@@ -776,7 +890,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                         &format!("HostKey {path}"),
                     ),
                     fence("Print the new fingerprint and send it to users:", &format!("ssh-keygen -lf {path}.pub")),
-                    test_and_restart(label),
+                    test_and_restart(sshd_host),
                     SECOND_LOGIN.into(),
                 ],
             }
@@ -803,7 +917,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 fix: vec![
                     "Replace users' weak keys first (see the authorized_keys issues).".into(),
                     restrict,
-                    test_and_restart(label),
+                    test_and_restart(sshd_host),
                     SECOND_LOGIN.into(),
                 ],
             }
@@ -870,7 +984,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             keys.sort();
             keys.dedup();
             Text {
-                title: "Weak SSH host key files on this machine".into(),
+                title: format!("Weak SSH host key files on {}", hostname(facts)),
                 summary: "Run `sudo pqc` to see whether sshd loads them".into(),
                 caution: None,
                 details: keys,
@@ -944,7 +1058,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 fix.push(format!("This server does not negotiate {group}. Upgrade its TLS library to OpenSSL 3.5.10+ (LTS) or 4.x, Go 1.24+ (1.26+ also defaults to SecP384r1MLKEM1024; avoid custom `tls.Config.CurvePreferences` that strip it), or rustls 0.23.48+ with aws-lc-rs."));
             }
             fix.push(tls_step(None, profile, legacy));
-            fix.push(test_and_reload(None));
+            fix.push(test_and_reload(None, facts));
             Text {
                 title: format!("TLS on {label} allows weak key exchange"),
                 summary: if timed_out {
@@ -1038,7 +1152,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
             } else {
                 details.push("An explicit curve list overrides the post-quantum defaults in OpenSSL 3.5 and later.".into());
             }
-            fix.push(test_and_reload(server));
+            fix.push(test_and_reload(server, facts));
             Text {
                 title: format!("Weak TLS settings in {}", tilde(file)),
                 summary: if p256_ca {
@@ -1069,7 +1183,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 .unwrap_or_default();
             let mlkem = order.iter().any(|a| a == "ssh-kex:mlkem768x25519-sha256");
             let first_weak = fs.iter().any(|f| f.rule != "SSH_CLIENT_CLASSICAL_FALLBACK" && blocks(f.verdict, profile) && f.severity.is_some());
-            let macos_crypto = cfg!(target_os = "macos") && std::path::Path::new("/etc/ssh/crypto.conf").exists();
+            let macos_crypto = facts.os == OsKind::Macos && facts.crypto_policies;
             let names: Vec<String> = order.iter().take(6).map(|a| alg_name(a)).collect();
             let mut details = vec![format!("Offers, in order: {}{}", names.join(", "), if order.len() > 6 { ", …" } else { "" })];
             if macos_crypto {
@@ -1106,7 +1220,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                 ),
                 format!("List both CA keys in {}, then re-sign user certificates with the replacement.", tilde(file)),
                 "Remove the old CA key.".into(),
-                test_and_restart("this machine"),
+                test_and_restart(sshd_host),
             ],
         },
         Kind::AgeKeys(file) => Text {
@@ -1214,7 +1328,8 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     None => format!("{} active Tailscale {} fell back to classical WireGuard (`wg-v1`).", n, if n == 1 { "peer" } else { "peers" }),
                 };
                 Text {
-                    title: format!("Tailscale has {} falling back to classical key exchange", plural(n, "active peer", "active peers")),
+                    // Fleet issue IDs hash the title, so the count is in the details.
+                    title: "Tailscale has active peers falling back to classical key exchange".into(),
                     summary: "Upgrade classical peers to Tailscale 1.106.3 or later".into(),
                     caution: None,
                     details: vec![
@@ -1257,7 +1372,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                     None => "Tailscale version was not observed".into(),
                 };
                 Text {
-                    title: "Tailscale on this machine is not post-quantum".into(),
+                    title: format!("Tailscale on {} is not post-quantum", hostname(facts)),
                     summary: match ver {
                         Some(v) => format!("Upgrade {v} to 1.106.3 or later"),
                         None => "Upgrade to 1.106.3 or later".into(),
@@ -1268,7 +1383,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
                         "Note: Tailscale 1.106.3+ upgrades peer-to-peer WireGuard tunnels; control-plane connections, Tailnet Lock (Ed25519), and `tailscale cert` remain classical.".into(),
                     ],
                     fix: vec![
-                        fence("Upgrade Tailscale on this machine to 1.106.3 or later, here or with your package manager or app store:", "tailscale update"),
+                        fence("Upgrade Tailscale to 1.106.3 or later with this command, your package manager or app store:", "tailscale update"),
                         "Upgrade all peers in your tailnet too. Connections to older peers silently fall back to classical X25519 (Tailscale 1.106.4+ shows `hybrid-pq` per peer in `tailscale status --verbose`).".into(),
                         format!(
                             "{}\nUntil every peer is upgraded, keep using post-quantum SSH and TLS inside the tunnel (Tailscale Serve's HTTPS negotiates X25519MLKEM768).",
@@ -1301,6 +1416,7 @@ fn issue(kind: &Kind, fs: &[&Finding], profile: Profile, snapshot: &Snapshot) ->
     targets.sort();
     targets.dedup();
     Issue {
+        kind: kind.clone(),
         category,
         remediation,
         domain,
@@ -1339,28 +1455,57 @@ fn reason_text(r: Reason) -> &'static str {
     }
 }
 
+/// Report on a snapshot of the machine pqc is running on.
 pub fn report(snapshot: &Snapshot, a: &Assessment) -> Report {
+    // The scan may have named the machine something else.
+    let hostname = if snapshot.targets.iter().any(|t| is_legacy_local(&t.id)) {
+        LEGACY_LOCAL_ID.to_string()
+    } else {
+        let local = snapshot.targets.iter().find(|t| t.local.is_some());
+        local.map_or_else(crate::capture_hostname, |t| t.id.clone())
+    };
+    let facts = HostFacts::local(hostname, discover::is_root());
+    build(&View { snapshot, facts: &facts, sources: None }, a)
+}
+
+/// Report on a snapshot of the host that `facts` describes, which need not be
+/// this one. Decisions do not change a report; see [`Issue::accepted`].
+pub fn report_with_facts(snapshot: &Snapshot, assessment: &Assessment, gate: &Gate, facts: &HostFacts) -> Report {
+    report_with_facts_and_sources(snapshot, assessment, gate, facts, None)
+}
+
+/// [`report_with_facts`], given what each observation came from, by ID.
+/// Imported targets have no local spec, so only this identifies their OpenVPN
+/// certificates.
+pub fn report_with_facts_and_sources(
+    snapshot: &Snapshot,
+    assessment: &Assessment,
+    _gate: &Gate,
+    facts: &HostFacts,
+    obs_sources: Option<&BTreeMap<H, ObservationSource>>,
+) -> Report {
+    build(&View { snapshot, facts, sources: obs_sources }, assessment)
+}
+
+fn build(view: &View, a: &Assessment) -> Report {
     let mut groups: BTreeMap<Kind, Vec<&Finding>> = BTreeMap::new();
     for f in &a.findings {
-        if let Some(k) = kind(f, snapshot) {
+        if let Some(k) = kind(f, view) {
             groups.entry(k).or_default().push(f);
         }
     }
     let mut issues: Vec<Issue> = groups
         .iter()
         .filter(|(_, fs)| fs.iter().any(|f| actionable(f, a.profile)))
-        .map(|(k, fs)| issue(k, fs, a.profile, snapshot))
+        .map(|(k, fs)| issue(k, fs, a.profile, view))
         .collect();
-    issues.sort_by(|x, y| {
-        (x.section(), x.category, rank(x.severity), x.conditional, &x.title)
-            .cmp(&(y.section(), y.category, rank(y.severity), y.conditional, &y.title))
-    });
+    issues.sort_by(|x, y| x.order().cmp(&y.order()));
 
     let mut unchecked: Vec<String> = a
         .coverage
         .iter()
         .filter(|c| c.gap())
-        .map(|c| format!("{}: {}", tilde(&c.locator), reason_text(c.reason)))
+        .map(|c| format!("{}: {}", tilde(&c.locator, view.facts), reason_text(c.reason)))
         .collect();
     unchecked.sort();
     unchecked.dedup();
@@ -1572,20 +1717,6 @@ mod tests {
         assert_eq!(kex.details[0], "Accepts: curve25519-sha256 (critical)");
         assert!(kex.fix.iter().any(|l| l.contains("KexAlgorithms mlkem768x25519-sha256")));
         assert_eq!(r.ok, 1);
-    }
-
-    #[test]
-    fn hostname_listeners_are_still_this_machine() {
-        use crate::scope::{Transport, listener_target_id};
-        for (ip, label) in [("127.0.0.1", "this machine (port 22)"), ("10.0.0.5", "this machine (10.0.0.5:22)")] {
-            let id = listener_target_id("web1", Transport::Ssh, ip.parse().unwrap(), 22);
-            let inv = Inventory::parse(
-                format!(r#"{{"v":1,"targets":[{{"id":"{id}","owner":"o","modes":["active"],"endpoint":{{"transport":"ssh","host":"{ip}","port":22,"allowed_ips":["{ip}"]}}}}]}}"#).as_bytes(),
-            )
-            .unwrap();
-            let snap = Snapshot::seal(inv.hash(), "p".into(), inv.targets, Evidence::default());
-            assert_eq!(host_label(&snap, &id, true), label);
-        }
     }
 
     #[test]
