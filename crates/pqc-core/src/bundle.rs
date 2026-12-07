@@ -439,6 +439,11 @@ fn materialize(b: CollectBundle, host_id: &str, policy: &Policy) -> Result<Mater
         let ctx = rehash(&c.context_kind, &c.context_parts);
         ev.cover(target_id(c.listener_index), &ctx, &c.locator, c.check, c.required, c.complete, c.reason);
     }
+    if ev.observations.is_empty() && ev.coverage.is_empty() {
+        // Otherwise a host could pass by reporting nothing.
+        let ctx = context("local-scope", &[target_id(None)]);
+        ev.cover(target_id(None), &ctx, target_id(None), Check::Scope, true, false, Reason::NothingToExamine);
+    }
     let snapshot = Snapshot::seal(inventory.hash(), hash("pqc/plan/v1", &plan), inventory.targets.clone(), ev);
     Ok(MaterializedBundle {
         digest,

@@ -417,3 +417,97 @@ fn local_history_is_this_machine_only() {
     assert_eq!(ids, [local, plain]);
     assert_eq!(s.history().unwrap().len(), 5);
 }
+
+fn commit_plain(s: &mut Store, req: &str, scan: &Scan) -> Result<i64, StoreError> {
+    s.commit_scan(req, &sha256_hex(b"request"), 100, &scan.inv, &scan.plan, &scan.snap, &scan.assess)
+}
+
+/// A decision about one machine must never apply to another that happens to
+/// have the same name.
+#[test]
+fn remote_hosts_and_standalone_scans_cannot_share_targets() {
+    let dir = Dir::new("standalone");
+    let mut s = dir.store();
+    for (id, mode) in [("ssh1", HostMode::Ssh), ("import1", HostMode::Import), ("probe1", HostMode::ProbeOnly)] {
+        // Standalone first. A host already in the roster is caught on commit.
+        s.upsert_fleet_host(&host(id, mode)).unwrap();
+        let (own, listener) = (scan(&[id]), format!("{id}--ssh-22-abcdef"));
+        commit_plain(&mut s, &format!("plain-{id}"), &own).unwrap();
+        let r = commit(&mut s, id, Vantage::Local, None, &format!("r1-{id}"), 100, &scan(&[&listener, id]));
+        assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))), "{id}");
+        assert!(s.request(&format!("r1-{id}")).unwrap().is_none());
+        // The host is free to have other targets, which are then its own.
+        commit(&mut s, id, Vantage::Local, None, &format!("r2-{id}"), 100, &scan(&[&listener])).unwrap();
+        let r = commit_plain(&mut s, &format!("plain2-{id}"), &scan(&["other", &listener]));
+        assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))), "{id}");
+        assert!(s.request(&format!("plain2-{id}")).unwrap().is_none());
+        // Even once the host is removed.
+        s.deactivate_fleet_host(id).unwrap();
+        let r = commit_plain(&mut s, &format!("plain3-{id}"), &scan(&[&listener]));
+        assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))), "{id}");
+        // A standalone scan may be repeated, and retried.
+        let again = commit_plain(&mut s, &format!("plain4-{id}"), &own).unwrap();
+        assert_eq!(commit_plain(&mut s, &format!("plain4-{id}"), &own).unwrap(), again);
+    }
+}
+
+/// The fleet's local host is the machine standalone scans are of.
+#[test]
+fn the_local_host_shares_targets_with_standalone_scans() {
+    let dir = Dir::new("continuity");
+    let mut s = dir.store();
+    s.upsert_fleet_host(&host("laptop", HostMode::Local)).unwrap();
+    s.upsert_fleet_host(&host("web1", HostMode::Ssh)).unwrap();
+    let laptop = scan(&["laptop"]);
+    commit_plain(&mut s, "p1", &laptop).unwrap();
+    commit(&mut s, "laptop", Vantage::Local, None, "r1", 100, &laptop).unwrap();
+    commit_plain(&mut s, "p2", &laptop).unwrap();
+    // But not with other hosts.
+    let r = commit(&mut s, "web1", Vantage::Local, None, "r2", 100, &laptop);
+    assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))));
+    commit(&mut s, "web1", Vantage::Local, None, "r3", 100, &scan(&["web1"])).unwrap();
+    let r = commit(&mut s, "laptop", Vantage::Local, None, "r4", 100, &scan(&["laptop", "web1"]));
+    assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))));
+}
+
+#[test]
+fn a_host_never_changes_between_local_and_remote() {
+    let dir = Dir::new("mode");
+    let mut s = dir.store();
+    s.upsert_fleet_host(&host("web1", HostMode::Ssh)).unwrap();
+    s.upsert_fleet_host(&host("laptop", HostMode::Local)).unwrap();
+    s.deactivate_fleet_host("web1").unwrap();
+    for (id, mode) in [("web1", HostMode::Local), ("laptop", HostMode::Ssh), ("laptop", HostMode::Import)] {
+        let before = s.get_fleet_host(id).unwrap();
+        let r = s.upsert_fleet_host(&host(id, mode));
+        assert!(matches!(r, Err(StoreError::Conflict("HOST_MODE_CONFLICT"))), "{id}");
+        assert_eq!(s.get_fleet_host(id).unwrap(), before);
+    }
+    for mode in [HostMode::Import, HostMode::ProbeOnly, HostMode::Ssh] {
+        s.upsert_fleet_host(&host("web1", mode)).unwrap();
+    }
+    s.upsert_fleet_host(&host("laptop", HostMode::Local)).unwrap();
+
+    // A name standalone scans already use could never be scanned remotely.
+    commit_plain(&mut s, "p1", &scan(&["nas"])).unwrap();
+    let r = s.upsert_fleet_host(&host("nas", HostMode::Ssh));
+    assert!(matches!(r, Err(StoreError::Conflict("TARGET_ID_COLLISION"))));
+    assert_eq!(s.get_fleet_host("nas").unwrap(), None);
+    s.upsert_fleet_host(&host("nas", HostMode::Local)).unwrap();
+}
+
+#[test]
+fn local_targets_are_this_machines_only() {
+    let dir = Dir::new("targets");
+    let mut s = dir.store();
+    s.upsert_fleet_host(&host("laptop", HostMode::Local)).unwrap();
+    s.upsert_fleet_host(&host("web1", HostMode::Ssh)).unwrap();
+    commit_plain(&mut s, "p1", &scan(&["edge"])).unwrap();
+    commit(&mut s, "laptop", Vantage::Local, None, "r1", 100, &scan(&["laptop"])).unwrap();
+    commit(&mut s, "web1", Vantage::Local, None, "r2", 100, &scan(&["web1"])).unwrap();
+    commit(&mut s, "web1", Vantage::Probe, None, "r3", 100, &scan(&["web1--probe-ssh-22-abcdef"])).unwrap();
+    s.deactivate_fleet_host("web1").unwrap();
+    let ids = |v: Vec<Target>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.local_targets().unwrap()), ["edge", "laptop"]);
+    assert_eq!(s.targets().unwrap().len(), 4);
+}

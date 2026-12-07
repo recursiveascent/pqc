@@ -3,18 +3,19 @@
 //! report; otherwise (or with `--json`) one versioned JSON response on
 //! stdout. Progress and diagnostics go to stderr.
 
-use pqc_core::bundle::collect_local_bundle;
+use pqc_core::bundle::{MAX_BUNDLE_BYTES, collect_local_bundle, validate_and_materialize_bundle};
 use pqc_core::evidence::Snapshot;
+use pqc_core::fleet::{DEFAULT_MAX_AGE, DiffVantage, FleetHost, HostMode, Vantage, evaluate_expect_resolved, host_diff};
 use pqc_core::packet::{PacketError, packet};
 use pqc_core::policy::{Assessment, Gate, GateStatus, Policy, blocks, diff, disposition, evaluate};
 use pqc_core::report::{HtmlOptions, Report, Section, SinceLast, batch_auto_prompt, batch_prompt, issues_prompt, plural, render_html, report, severity_word, step_lines};
-use pqc_core::scope::{Inventory, ScopeError};
+use pqc_core::scope::{Inventory, ScopeError, parse_endpoint_uri};
 use pqc_core::store::{DecisionInput, Store, StoreError};
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,8 +41,16 @@ advanced: pqc [--db PATH] COMMAND
   evaluate --snapshot N --profile PROFILE
   show     (inventory | history | snapshot N | assessment N PROFILE) [--as-of UNIX_SECONDS]
   diff     --from N --to N --profile PROFILE
+  diff     --host NAME [--vantage all|local|probe] [--from N --to N] [--profile PROFILE]
   decision --input FILE
   packet   --snapshot N --profile PROFILE --target ID --finding HASH
+  fleet    add NAME [SSH_TARGET] [--sudo] [--remote-bin PATH] [--endpoint URI ...]
+           add NAME --probe-only --endpoint URI ...   (URI: ssh://HOST[:PORT] or tls://HOST[:PORT][?sni=NAME])
+           add NAME --import [--endpoint URI ...]     never logged in to: bring its bundles here yourself
+           add [NAME] --local [--endpoint URI ...]    this machine
+           remove NAME
+           list [--all] [--json]
+           import --host NAME [FILE|-] [--profile PROFILE] [--strict] [--expect-resolved HASH]
   skill    print the embedded agent skill (skills/pqc/SKILL.md)
   version  print the pqc version (-V, --version)
 profiles: IMMEDIATE_HYBRID (default), CNSA_2_0_STRICT, STOPGAP_NO_256_ECC";
@@ -67,6 +76,14 @@ impl From<StoreError> for Fail {
     fn from(e: StoreError) -> Fail {
         match e {
             StoreError::Busy => Fail { code: "BUSY", exit: 6, retryable: true, field: None, detail: "database lock timed out".into() },
+            StoreError::Conflict("TARGET_ID_COLLISION") => invalid(
+                "TARGET_ID_COLLISION",
+                "another machine's saved results already use this name; use another (--host NAME names this machine)",
+            ),
+            StoreError::Conflict("HOST_MODE_CONFLICT") => invalid(
+                "HOST_MODE_CONFLICT",
+                "a host added with --local cannot become a remote one, or the reverse; use another name",
+            ),
             StoreError::Conflict(c) => invalid(c, c),
             StoreError::NotFound(c) => invalid(c, c),
             StoreError::Invalid(d) => invalid("CONSTRAINT_VIOLATION", d),
@@ -100,13 +117,18 @@ struct Ok_ {
 struct Args {
     pos: Vec<String>,
     flags: BTreeMap<String, String>,
+    /// Values of `MULTI_FLAGS`, in order.
+    multi: BTreeMap<String, Vec<String>>,
 }
 
-const BOOL_FLAGS: &[&str] = &["--active", "--auto", "--public", "--json", "--strict"];
+const BOOL_FLAGS: &[&str] =
+    &["--active", "--all", "--auto", "--import", "--json", "--local", "--probe-only", "--public", "--strict", "--sudo"];
+/// Flags that may be repeated.
+const MULTI_FLAGS: &[&str] = &["--endpoint"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
-        let mut a = Args { pos: vec![], flags: BTreeMap::new() };
+        let mut a = Args { pos: vec![], flags: BTreeMap::new(), multi: BTreeMap::new() };
         let mut it = raw.iter();
         while let Some(s) = it.next() {
             if let Some(name) = s.strip_prefix("--").map(|_| s.as_str()) {
@@ -118,7 +140,9 @@ impl Args {
                 } else {
                     it.next().ok_or_else(|| invalid("MISSING_VALUE", name))?.clone()
                 };
-                if a.flags.insert(name.to_string(), v).is_some() {
+                if MULTI_FLAGS.contains(&name) {
+                    a.multi.entry(name.to_string()).or_default().push(v);
+                } else if a.flags.insert(name.to_string(), v).is_some() {
                     return Err(invalid("DUPLICATE_FLAG", name));
                 }
             } else {
@@ -129,6 +153,9 @@ impl Args {
     }
     fn get(&self, f: &str) -> Option<&str> {
         self.flags.get(f).map(String::as_str)
+    }
+    fn all(&self, f: &str) -> &[String] {
+        self.multi.get(f).map_or(&[], Vec::as_slice)
     }
     fn req(&self, f: &'static str) -> Result<&str, Fail> {
         self.get(f).ok_or_else(|| bad_field(f, format!("{f} is required")))
@@ -141,6 +168,9 @@ impl Args {
     }
     fn profile(&self, f: &'static str) -> Result<Profile, Fail> {
         parse_profile(self.req(f)?, f)
+    }
+    fn profile_or_default(&self) -> Result<Profile, Fail> {
+        self.get("--profile").map_or(Ok(Profile::ImmediateHybrid), |p| parse_profile(p, "--profile"))
     }
 }
 
@@ -231,7 +261,7 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
         }
         i += 2;
     }
-    const COMMANDS: &[&str] = &["check", "collect", "report", "prompt", "scan", "evaluate", "show", "diff", "decision", "packet"];
+    const COMMANDS: &[&str] = &["check", "collect", "report", "prompt", "scan", "evaluate", "show", "diff", "decision", "packet", "fleet"];
     if matches!(raw.get(i).map(String::as_str), Some("help" | "-h" | "--help")) {
         eprintln!("{USAGE}");
         std::process::exit(0);
@@ -284,6 +314,7 @@ fn run(raw: &[String]) -> (String, Result<Ok_, Fail>) {
             "diff" => diff_cmd(&db, rest),
             "decision" => decision(&db, rest),
             "packet" => packet_cmd(&db, rest),
+            "fleet" => fleet(&db, rest),
             _ => Err(invalid("USAGE", format!("unknown command {op}"))),
         }
     })();
@@ -324,10 +355,7 @@ fn scan(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         return Err(bad_field("--public", "public identity collection is not available in this build"));
     }
     let policy = Policy::embedded();
-    let profile = match a.get("--profile") {
-        Some(p) => parse_profile(p, "--profile")?,
-        None => Profile::ImmediateHybrid,
-    };
+    let profile = a.profile_or_default()?;
     let active = a.has("--active");
     let target = a.get("--target");
     let mut store = Store::open(db)?;
@@ -527,10 +555,7 @@ fn target_labels(snapshot: &Snapshot) -> Vec<String> {
 fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let a = Args::parse(raw, &["--profile", "--json", "--strict", "--html", "--host"])?;
     let host = host_override(&a)?;
-    let profile = match a.get("--profile") {
-        Some(p) => parse_profile(p, "--profile")?,
-        None => Profile::ImmediateHybrid,
-    };
+    let profile = a.profile_or_default()?;
     let human = !a.has("--json") && std::io::stdout().is_terminal();
     let policy = Policy::embedded();
     let owner = std::env::var("USER").unwrap_or_else(|_| "operator".into());
@@ -627,11 +652,16 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
 /// is invalid, so check it first.
 fn host_override(a: &Args) -> Result<Option<&str>, Fail> {
     match a.get("--host") {
-        Some(h) if !pqc_core::valid_host_id(h) => {
-            Err(bad_field("--host", "use 1-32 lowercase letters, digits and single hyphens, not starting with this-machine"))
-        }
-        h => Ok(h),
+        Some(h) => host_id(h, "--host").map(Some),
+        None => Ok(None),
     }
+}
+
+fn host_id<'a>(h: &'a str, field: &'static str) -> Result<&'a str, Fail> {
+    if !pqc_core::valid_host_id(h) {
+        return Err(bad_field(field, "use 1-32 lowercase letters, digits and single hyphens, not starting with this-machine"));
+    }
+    Ok(h)
 }
 
 fn collect_cmd(raw: &[String]) -> Result<Ok_, Fail> {
@@ -657,17 +687,14 @@ fn report_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     if !a.pos.is_empty() {
         return Err(invalid("USAGE", "report takes no positional arguments"));
     }
-    let profile = match a.get("--profile") {
-        Some(p) => parse_profile(p, "--profile")?,
-        None => Profile::ImmediateHybrid,
-    };
+    let profile = a.profile_or_default()?;
     let strict = a.has("--strict");
     let at = as_of(&a)?;
     let store = Store::open(db)?;
     let id = match a.get("--snapshot") {
         Some(_) => a.int("--snapshot")?,
         None => store
-            .history()?
+            .local_only_history()?
             .last()
             .map(|e| e.snapshot_id)
             .ok_or_else(|| invalid("SNAPSHOT_NOT_FOUND", "no saved snapshots; run `pqc` first"))?,
@@ -717,15 +744,12 @@ fn prompt_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     if a.has("--auto") && !a.pos.is_empty() {
         return Err(invalid("INVALID_REQUEST", "--auto cannot be combined with explicit issue numbers"));
     }
-    let profile = match a.get("--profile") {
-        Some(p) => parse_profile(p, "--profile")?,
-        None => Profile::ImmediateHybrid,
-    };
+    let profile = a.profile_or_default()?;
     let store = Store::open(db)?;
     let id = match a.get("--snapshot") {
         Some(_) => a.int("--snapshot")?,
         None => store
-            .history()?
+            .local_only_history()?
             .last()
             .map(|e| e.snapshot_id)
             .ok_or_else(|| invalid("SNAPSHOT_NOT_FOUND", "no saved snapshots; run `pqc` first"))?,
@@ -926,8 +950,8 @@ fn show(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let num = |s: &str| s.parse::<i64>().map_err(|_| invalid("USAGE", "snapshot id must be an integer"));
     let (data, meta) = match pos.as_slice() {
-        ["inventory"] => (json!({"targets": store.targets()?}), Meta::default()),
-        ["history"] => (json!({"entries": store.history()?}), Meta::default()),
+        ["inventory"] => (json!({"targets": store.local_targets()?}), Meta::default()),
+        ["history"] => (json!({"entries": store.local_only_history()?}), Meta::default()),
         ["snapshot", n] => {
             let s = store.snapshot(num(n)?)?;
             let meta = Meta { snapshot_id: Some(s.id), captured_at: Some(s.captured_at), request_id: Some(s.request_id), ..Meta::default() };
@@ -948,7 +972,13 @@ fn assess(store: &Store, id: i64, profile: Profile) -> Result<(Assessment, pqc_c
 }
 
 fn diff_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
-    let a = Args::parse(raw, &["--from", "--to", "--profile"])?;
+    let a = Args::parse(raw, &["--from", "--to", "--profile", "--host", "--vantage"])?;
+    if let Some(host) = a.get("--host") {
+        return host_diff_cmd(db, &a, host);
+    }
+    if a.has("--vantage") {
+        return Err(bad_field("--vantage", "--vantage needs --host"));
+    }
     let profile = a.profile("--profile")?;
     let store = Store::open(db)?;
     // Both sides are re-evaluated under the current bundle so posture
@@ -958,6 +988,18 @@ fn diff_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let data = json!({"from": from.evidence_hash, "to": to.evidence_hash, "profile": profile,
                       "policy_hash": to.policy_hash, "changes": diff(&from, &to)});
     Ok(Ok_ { data, exit: 0, meta: Meta::default(), text: None })
+}
+
+fn host_diff_cmd(db: &Path, a: &Args, host: &str) -> Result<Ok_, Fail> {
+    let profile = a.profile_or_default()?;
+    let vantage = a.get("--vantage").unwrap_or("all");
+    let vantage = DiffVantage::parse(vantage).ok_or_else(|| bad_field("--vantage", "expected all, local or probe"))?;
+    let (from, to) = match (a.has("--from"), a.has("--to")) {
+        (false, false) => (None, None),
+        _ => (Some(a.int("--from")?), Some(a.int("--to")?)),
+    };
+    let d = host_diff(&Store::open(db)?, host, vantage, from, to, profile, Policy::embedded())?;
+    Ok(Ok_ { data: serde_json::to_value(&d).expect("serializable"), exit: 0, meta: Meta::default(), text: None })
 }
 
 fn decision(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
@@ -995,6 +1037,238 @@ fn packet_cmd(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
         data: serde_json::to_value(&p).expect("serializable"),
         exit: 0,
         meta: Meta { snapshot_id: Some(id), captured_at: Some(s.captured_at), ..Meta::default() },
+        text: None,
+    })
+}
+
+fn fleet(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let usage = || invalid("USAGE", "fleet (add | remove | list | import)");
+    let (sub, rest) = raw.split_first().ok_or_else(usage)?;
+    match sub.as_str() {
+        "add" => fleet_add(db, rest),
+        "remove" => fleet_remove(db, rest),
+        "list" => fleet_list(db, rest),
+        "import" => fleet_import(db, rest),
+        _ => Err(usage()),
+    }
+}
+
+/// Whether `s` can be given to ssh as a destination: never an option, and
+/// nothing a shell would interpret should ssh_config pass it to one.
+fn valid_ssh_target(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@:%+/[]".contains(&b))
+        && !s.split(['@', '/']).any(|part| part.starts_with('-'))
+}
+
+/// Whether `s` is a path that means the same to any shell.
+fn valid_remote_bin(s: &str) -> bool {
+    s.len() <= 1024
+        && s.starts_with('/')
+        && !s.ends_with('/')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))
+}
+
+fn fleet_add(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--probe-only", "--import", "--local", "--endpoint", "--sudo", "--remote-bin"])?;
+    let mode = match (a.has("--probe-only"), a.has("--import"), a.has("--local")) {
+        (false, false, false) => HostMode::Ssh,
+        (true, false, false) => HostMode::ProbeOnly,
+        (false, true, false) => HostMode::Import,
+        (false, false, true) => HostMode::Local,
+        _ => return Err(invalid("INVALID_REQUEST", "use only one of --probe-only, --import and --local")),
+    };
+    let (name, target) = match a.pos.as_slice() {
+        [] if mode == HostMode::Local => (pqc_core::capture_hostname(), None),
+        [name] => (name.clone(), None),
+        [name, target] => (name.clone(), Some(target.clone())),
+        _ => return Err(invalid("USAGE", "fleet add NAME [SSH_TARGET], or fleet add [NAME] --local")),
+    };
+    host_id(&name, "NAME")?;
+    let remote_bin = a.get("--remote-bin").map(str::to_string);
+    if mode != HostMode::Ssh {
+        for (field, given) in [("SSH_TARGET", target.is_some()), ("--sudo", a.has("--sudo")), ("--remote-bin", remote_bin.is_some())] {
+            if given {
+                return Err(bad_field(field, format!("{field} is only for hosts reached over SSH")));
+            }
+        }
+    }
+    let ssh_target = (mode == HostMode::Ssh).then(|| target.unwrap_or_else(|| name.clone()));
+    if ssh_target.as_deref().is_some_and(|t| !valid_ssh_target(t)) {
+        return Err(bad_field("SSH_TARGET", "expected a host, USER@HOST or an alias from ~/.ssh/config"));
+    }
+    if remote_bin.as_deref().is_some_and(|p| !valid_remote_bin(p)) {
+        return Err(bad_field("--remote-bin", "expected an absolute path of letters, digits and . _ - +"));
+    }
+    let mut probe_endpoints = vec![];
+    for uri in a.all("--endpoint") {
+        let e = parse_endpoint_uri(uri)?;
+        if !probe_endpoints.contains(&e) {
+            probe_endpoints.push(e);
+        }
+    }
+    if mode == HostMode::ProbeOnly && probe_endpoints.is_empty() {
+        return Err(bad_field("--endpoint", "--probe-only needs an --endpoint to probe"));
+    }
+    let mut store = Store::open(db)?;
+    let created = store.get_fleet_host(&name)?.is_none();
+    store.upsert_fleet_host(&FleetHost {
+        id: name.clone(),
+        ssh_target,
+        mode,
+        probe_endpoints,
+        default_sudo: a.has("--sudo"),
+        remote_bin,
+        active: true,
+        added_at: now(),
+    })?;
+    Ok(Ok_ { data: json!({"host": store.get_fleet_host(&name)?, "created": created}), exit: 0, meta: Meta::default(), text: None })
+}
+
+fn fleet_remove(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &[])?;
+    let [name] = a.pos.as_slice() else { return Err(invalid("USAGE", "fleet remove NAME")) };
+    Store::open(db)?.deactivate_fleet_host(name)?;
+    Ok(Ok_ { data: json!({"host": name, "active": false}), exit: 0, meta: Meta::default(), text: None })
+}
+
+fn fleet_list(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--all", "--json"])?;
+    if !a.pos.is_empty() {
+        return Err(invalid("USAGE", "fleet list takes no positional arguments"));
+    }
+    let store = Store::open(db)?;
+    let mut hosts = vec![];
+    for h in store.list_fleet_hosts(a.has("--all"))? {
+        let attempts = store.host_attempts(&h.id)?;
+        let mut vantages = vec![];
+        for v in [Vantage::Local, Vantage::Probe] {
+            let snap = store.latest_host_snapshot(&h.id, v)?;
+            let attempt = attempts.iter().find(|a| a.vantage == v);
+            if snap.is_some() || attempt.is_some() {
+                vantages.push(json!({
+                    "vantage": v,
+                    "snapshot_id": snap.as_ref().map(|s| s.snapshot_id),
+                    "captured_at": snap.as_ref().map(|s| s.captured_at),
+                    "attempted_at": attempt.map(|a| a.attempted_at),
+                    "error": attempt.and_then(|a| a.error.as_deref()),
+                }));
+            }
+        }
+        let mut host = serde_json::to_value(&h).expect("serializable");
+        host["vantages"] = json!(vantages);
+        hosts.push(host);
+    }
+    let at = now();
+    let human = !a.has("--json") && std::io::stdout().is_terminal();
+    let text = human.then(|| render_hosts(&hosts, at));
+    Ok(Ok_ { data: json!({"hosts": hosts}), exit: 0, meta: Meta { as_of: Some(at), ..Meta::default() }, text })
+}
+
+/// `fleet list` hosts as text, one per line.
+fn render_hosts(hosts: &[Value], now: i64) -> String {
+    use std::fmt::Write;
+    if hosts.is_empty() {
+        return "No hosts yet. Add one with `pqc fleet add NAME`.\n".into();
+    }
+    let mut o = String::new();
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    for h in hosts {
+        let mut seen = vec![];
+        for v in h["vantages"].as_array().into_iter().flatten() {
+            let mut line = match v["captured_at"].as_i64() {
+                Some(at) => format!("{} {}", s(&v["vantage"]), ago(now - at)),
+                None => format!("{} never", s(&v["vantage"])),
+            };
+            if let Some(e) = v["error"].as_str() {
+                // It may quote a remote host.
+                let e: String = e.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).take(200).collect();
+                let _ = write!(line, " (last attempt failed: {e})");
+            }
+            seen.push(line);
+        }
+        let scanned = if seen.is_empty() { "never scanned".into() } else { seen.join(", ") };
+        let removed = if h["active"] == false { "  (removed)" } else { "" };
+        let _ = writeln!(o, "{:<32}  {:<10}  {scanned}{removed}", s(&h["id"]), s(&h["mode"]));
+    }
+    o
+}
+
+/// A bundle's bytes; one byte too many if it is larger than any may be.
+fn read_bundle(path: &str) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    let limit = MAX_BUNDLE_BYTES as u64 + 1;
+    match path {
+        "-" => std::io::stdin().lock().take(limit).read_to_end(&mut bytes)?,
+        _ => File::open(path)?.take(limit).read_to_end(&mut bytes)?,
+    };
+    Ok(bytes)
+}
+
+fn fleet_import(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
+    let a = Args::parse(raw, &["--host", "--profile", "--strict", "--expect-resolved"])?;
+    let host = host_id(a.req("--host")?, "--host")?;
+    let profile = a.profile_or_default()?;
+    let expect = a.get("--expect-resolved").map(str::to_string);
+    if expect.as_deref().is_some_and(|k| !pqc_core::valid_hash(k)) {
+        return Err(bad_field("--expect-resolved", "expected a finding's 64-digit hash"));
+    }
+    let path = match a.pos.as_slice() {
+        [] => "-",
+        [path] => path,
+        _ => return Err(invalid("USAGE", "fleet import takes one bundle")),
+    };
+    let bytes = read_bundle(path).map_err(|e| bad_field("FILE", e.to_string()))?;
+    let policy = Policy::embedded();
+    let at = now();
+    let m = validate_and_materialize_bundle(&bytes, host, at, policy).map_err(|e| invalid(e.code, e.detail))?;
+    if m.host_facts.hostname != host {
+        eprintln!("pqc: note: importing as {host} a bundle from a machine that calls itself {}", m.host_facts.hostname);
+    }
+
+    let mut store = Store::open(db)?;
+    match store.get_fleet_host(host)? {
+        Some(h) if h.active => {}
+        Some(_) => return Err(invalid("UNKNOWN_HOST", format!("{host} was removed from the fleet; add it again first"))),
+        None => store.upsert_fleet_host(&FleetHost {
+            id: host.into(),
+            ssh_target: None,
+            mode: HostMode::Import,
+            probe_endpoints: vec![],
+            default_sudo: false,
+            remote_bin: None,
+            active: true,
+            added_at: at,
+        })?,
+    }
+    // Compared with what was known before this bundle.
+    let outcome = match &expect {
+        Some(key) => Some(evaluate_expect_resolved(
+            &store, host, Vantage::Local, &m.snapshot, m.captured_at, key, profile, policy, at, DEFAULT_MAX_AGE,
+        )?),
+        None => None,
+    };
+    let assessment = evaluate(&m.snapshot, policy, profile);
+    let request_id = format!("fleet-import:{host}:{}", m.digest);
+    let duplicate = store.request(&request_id)?.is_some();
+    let id = store.commit_host_snapshot_with_meta(
+        host, Vantage::Local, Some(&m.digest), &m.host_facts, Some(&m.bundle_meta_json()), &request_id, &m.digest,
+        m.captured_at, &m.inventory, &m.plan, &m.snapshot, &assessment,
+    )?;
+    // A bundle imported before may have been evaluated under another profile.
+    store.save_assessment(id, &assessment)?;
+    // The host was examined when the bundle was made, so an old bundle does
+    // not clear the error of a later attempt.
+    store.record_host_attempt(host, Vantage::Local, m.captured_at.min(at), None)?;
+
+    let gate = disposition(&assessment, &store.decisions(profile, &policy.hash)?, at, a.has("--strict"));
+    Ok(Ok_ {
+        exit: outcome.map_or(gate_exit(gate.status), |o| o.exit_code()),
+        data: json!({
+            "host": host, "bundle_digest": m.digest, "duplicate": duplicate, "assessment": assessment, "gate": gate,
+            "expect_resolved": outcome.map(|o| json!({"finding": expect, "outcome": o})),
+        }),
+        meta: Meta { snapshot_id: Some(id), captured_at: Some(m.captured_at), as_of: Some(at), request_id: Some(request_id) },
         text: None,
     })
 }
@@ -1498,5 +1772,344 @@ mod tests {
         assert!(text(&gate).contains("1 private file unreadable"));
         gate.status = GateStatus::Pass;
         assert!(text(&gate).contains("No problems found"));
+    }
+
+    fn cli(db: &Path, args: &[&str]) -> Result<Ok_, Fail> {
+        let mut raw = vec!["--db".to_string(), db.display().to_string()];
+        raw.extend(args.iter().map(|s| s.to_string()));
+        run(&raw).1
+    }
+
+    /// Error code and exit status of a command that must fail.
+    fn fails(db: &Path, args: &[&str]) -> (&'static str, i32) {
+        let e = cli(db, args).err().unwrap_or_else(|| panic!("{args:?} succeeded"));
+        (e.code, e.exit)
+    }
+
+    const WEAK: &str = "ssh-kex:curve25519-sha256";
+    const GOOD: &str = "ssh-kex:mlkem768x25519-sha256";
+
+    /// What `web1` reports: one SSH key exchange method, or with none nothing
+    /// at all. Returns the path of the bundle.
+    fn bundle(dir: &Path, captured_at: i64, kex: Option<&str>) -> String {
+        let origin = json!({"listener_index": null, "context_kind": "sshd-t",
+            "context_parts": ["sshd://effective-config"], "locator": "sshd://effective-config"});
+        let with = |extra: Value| {
+            let mut v = origin.clone();
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let obs = kex.map(|k| with(json!({"role": "SSH_KEX", "source": "OPENSSH_SERVER", "key_material": null, "facts":
+            {"kind": "OFFER", "row": "sshd-t", "axis": "KEX", "offered": [k], "selected": k, "outcome": "CONFIGURED"}})));
+        let cov = kex.map(|_| with(json!({"check": "FILE_READ", "required": true, "complete": true, "reason": "OK"})));
+        let b = json!({"bundle_v": 1, "collector_version": "0.2.1", "captured_at": captured_at,
+            "host_facts": {"hostname": "web1", "os": "linux", "arch": "x86_64", "is_root": true,
+                           "init_system": "systemd", "crypto_policies": false},
+            "listeners": [], "observations": Vec::from_iter(obs), "coverage": Vec::from_iter(cov), "notes": [],
+            "service_bindings": [{"listener_index": null, "source": "OPENSSH_SERVER", "port": 22,
+                                  "default_server": true, "ambiguous": false}]});
+        let path = dir.join(format!("bundle-{captured_at}-{}.json", kex.unwrap_or("none").replace(':', "-")));
+        fs::write(&path, canonical(&b)).unwrap();
+        path.display().to_string()
+    }
+
+    #[test]
+    fn fleet_add_records_how_to_reach_a_host() {
+        let dir = temp_dir("fleet-add");
+        let db = dir.join("pqc.db");
+        let add = |args: &[&str]| cli(&db, &[&["fleet", "add"], args].concat());
+        let ok = add(&["web1"]).unwrap();
+        assert_eq!((ok.exit, &ok.data["created"], &ok.data["host"]["mode"]), (0, &json!(true), &json!("ssh")));
+        assert_eq!(ok.data["host"]["ssh_target"], "web1");
+
+        // Adding a host again replaces its settings.
+        let ok = add(&[
+            "web1", "ops@web1.example.org", "--sudo", "--remote-bin", "/usr/local/bin/pqc", "--endpoint", "ssh://web1.example.org:2222",
+            "--endpoint", "tls://web1.example.org?sni=www.example.org", "--endpoint", "ssh://WEB1.example.org:2222",
+        ])
+        .unwrap();
+        assert_eq!(ok.data["created"], false);
+        let h = Store::open(&db).unwrap().get_fleet_host("web1").unwrap().unwrap();
+        assert_eq!((h.mode, h.ssh_target.as_deref(), h.remote_bin.as_deref()), (HostMode::Ssh, Some("ops@web1.example.org"), Some("/usr/local/bin/pqc")));
+        assert!(h.default_sudo && h.active);
+        let eps: Vec<_> = h.probe_endpoints.iter().map(|e| (e.transport, e.port, e.sni.as_deref())).collect();
+        assert_eq!(eps, [(scope::Transport::Ssh, 2222, None), (scope::Transport::Tls, 443, Some("www.example.org"))]);
+
+        let mode = |args: &[&str]| {
+            let ok = add(args).unwrap();
+            assert_eq!(ok.data["host"]["ssh_target"], Value::Null);
+            ok.data["host"]["mode"].as_str().unwrap().to_string()
+        };
+        assert_eq!(mode(&["nas", "--probe-only", "--endpoint", "tls://nas.example.org"]), "probe_only");
+        assert_eq!(mode(&["airgap", "--import", "--endpoint", "ssh://192.0.2.7"]), "import");
+        assert_eq!(mode(&["laptop", "--local"]), "local");
+        // This machine's name is its hostname unless given.
+        assert_eq!(add(&["--local"]).unwrap().data["host"]["id"], json!(pqc_core::capture_hostname()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_add_rejects_what_it_cannot_use() {
+        let dir = temp_dir("fleet-add-bad");
+        let db = dir.join("pqc.db");
+        let add = |args: &[&str]| fails(&db, &[&["fleet", "add"], args].concat());
+        for bad in ["Web1", "a--b", "this-machine", "web1.example.org", ""] {
+            assert_eq!(add(&[bad]), ("INVALID_REQUEST", 2), "{bad:?}");
+        }
+        for bad in ["-oProxyCommand=sh", "-lroot", "ops@-lroot", "ssh://-lroot", "web1 reboot", "web1;reboot", "$(reboot)", "", "a\nb"] {
+            assert_eq!(add(&["web1", bad]), ("INVALID_REQUEST", 2), "{bad:?}");
+        }
+        for bad in ["pqc", "/opt/pqc;reboot", "/opt/a b", "/opt/$HOME", "/", ""] {
+            assert_eq!(add(&["web1", "--remote-bin", bad]), ("INVALID_REQUEST", 2), "{bad:?}");
+        }
+        for bad in ["web1.example.org:443", "https://web1.example.org", "ssh://web1?sni=a"] {
+            assert_eq!(add(&["web1", "--endpoint", bad]), ("INVALID_ENDPOINT", 2), "{bad:?}");
+        }
+        for bad in [
+            &["web1", "--local", "--import"][..], &["web1", "--local", "--probe-only", "--endpoint", "ssh://a"],
+            &["web1", "--import", "--probe-only", "--endpoint", "ssh://a"], &["web1", "--probe-only"],
+            &["web1", "ops@web1", "--local"], &["web1", "ops@web1", "--import"], &["web1", "--local", "--sudo"],
+            &["web1", "--import", "--remote-bin", "/opt/pqc"],
+        ] {
+            assert_eq!(add(bad), ("INVALID_REQUEST", 2), "{bad:?}");
+        }
+        assert_eq!(add(&[]), ("USAGE", 2));
+        assert_eq!(add(&["a", "b", "c"]), ("USAGE", 2));
+        assert_eq!(add(&["a", "--sudo", "--sudo"]), ("DUPLICATE_FLAG", 2));
+        assert_eq!(add(&["a", "--endpoint"]), ("MISSING_VALUE", 2));
+        assert_eq!(fails(&db, &["fleet"]), ("USAGE", 2));
+        assert_eq!(fails(&db, &["fleet", "nonsense"]), ("USAGE", 2));
+        assert!(Store::open(&db).unwrap().list_fleet_hosts(true).unwrap().is_empty());
+
+        // Its past snapshots would become this machine's, or the reverse.
+        cli(&db, &["fleet", "add", "web1"]).unwrap();
+        cli(&db, &["fleet", "remove", "web1"]).unwrap();
+        assert_eq!(add(&["web1", "--local"]), ("HOST_MODE_CONFLICT", 2));
+        cli(&db, &["fleet", "add", "laptop", "--local"]).unwrap();
+        assert_eq!(add(&["laptop"]), ("HOST_MODE_CONFLICT", 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_list_shows_active_hosts_and_how_fresh_they_are() {
+        let dir = temp_dir("fleet-list");
+        let db = dir.join("pqc.db");
+        for h in ["web1", "web2"] {
+            cli(&db, &["fleet", "add", h]).unwrap();
+        }
+        let at = now() - 7200;
+        let id = cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, at, Some(GOOD))]).unwrap().meta.snapshot_id;
+        Store::open(&db).unwrap().record_host_attempt("web1", Vantage::Probe, at, Some("gone\u{1b}[2J\u{202e}")).unwrap();
+
+        let list = |args: &[&str]| cli(&db, &[&["fleet", "list", "--json"], args].concat()).unwrap().data["hosts"].take();
+        let hosts = list(&[]);
+        assert_eq!((&hosts[0]["id"], &hosts[1]["id"], hosts.as_array().unwrap().len()), (&json!("web1"), &json!("web2"), 2));
+        let v = &hosts[0]["vantages"];
+        assert_eq!((&v[0]["vantage"], &v[0]["snapshot_id"], &v[0]["captured_at"], &v[0]["error"]), (&json!("local"), &json!(id), &json!(at), &Value::Null));
+        assert_eq!((&v[1]["vantage"], &v[1]["snapshot_id"], &v[1]["attempted_at"]), (&json!("probe"), &Value::Null, &json!(at)));
+        assert_eq!(hosts[1]["vantages"], json!([]));
+
+        let text = render_hosts(hosts.as_array().unwrap(), at + 7200);
+        assert!(text.contains("web1") && text.contains("local 2 hours ago"), "{text}");
+        // Errors may quote a remote host.
+        assert!(text.contains("gone") && !text.contains('\u{1b}') && !text.contains('\u{202e}'), "{text}");
+        assert!(text.contains("web2") && text.contains("never"), "{text}");
+        assert!(render_hosts(&[], 0).contains("pqc fleet add"));
+
+        assert_eq!(cli(&db, &["fleet", "remove", "web2"]).unwrap().data, json!({"host": "web2", "active": false}));
+        assert_eq!(list(&[]).as_array().unwrap().len(), 1);
+        let all = list(&["--all"]);
+        assert_eq!((&all[1]["id"], &all[1]["active"]), (&json!("web2"), &json!(false)));
+        assert!(render_hosts(all.as_array().unwrap(), 0).contains("removed"));
+        assert_eq!(fails(&db, &["fleet", "remove", "nope"]), ("UNKNOWN_HOST", 2));
+        assert_eq!(fails(&db, &["fleet", "remove"]), ("USAGE", 2));
+        assert_eq!(fails(&db, &["fleet", "list", "web1"]), ("USAGE", 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_import_saves_a_bundle_once_with_its_metadata() {
+        let dir = temp_dir("fleet-import");
+        let db = dir.join("pqc.db");
+        let at = now() - 100;
+        let weak = bundle(&dir, at, Some(WEAK));
+        let ok = cli(&db, &["fleet", "import", "--host", "web1", &weak]).unwrap();
+        assert_eq!((ok.exit, &ok.data["duplicate"], &ok.data["gate"]["status"]), (3, &json!(false), &json!("fail")));
+        assert!(ok.data["expect_resolved"].is_null());
+        let id = ok.meta.snapshot_id.unwrap();
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.get_fleet_host("web1").unwrap().unwrap().mode, HostMode::Import);
+        let m = store.host_snapshot_meta(id).unwrap().unwrap();
+        assert_eq!((m.captured_at, m.vantage, m.host_facts.hostname.as_str()), (at, Vantage::Local, "web1"));
+        assert_eq!(m.bundle_meta["service_bindings"][0]["port"], 22);
+        let obs = &store.snapshot(id).unwrap().snapshot.observations[0].id;
+        assert_eq!(m.bundle_meta["obs_meta"][obs], json!(["OPENSSH_SERVER", null]));
+        assert_eq!(store.host_attempts("web1").unwrap()[0].error, None);
+        // A failure since the bundle was made outlives importing it.
+        Store::open(&db).unwrap().record_host_attempt("web1", Vantage::Local, at + 50, Some("timed out")).unwrap();
+        cli(&db, &["fleet", "import", "--host", "web1", &weak]).unwrap();
+        assert!(store.host_attempts("web1").unwrap()[0].error.is_some());
+        cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, at + 60, Some(WEAK))]).unwrap();
+        assert_eq!(store.host_attempts("web1").unwrap()[0].error, None);
+
+        // The same bundle again, evaluated differently.
+        let strict = cli(&db, &["fleet", "import", "--host", "web1", "--profile", "CNSA_2_0_STRICT", &weak]).unwrap();
+        assert_eq!((strict.meta.snapshot_id, &strict.data["duplicate"]), (Some(id), &json!(true)));
+        assert_eq!(strict.data["assessment"]["profile"], "CNSA_2_0_STRICT");
+        assert_eq!(cli(&db, &["show", "assessment", &id.to_string(), "CNSA_2_0_STRICT"]).unwrap().exit, 0);
+
+        let good = cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, at + 1, Some(GOOD))]).unwrap();
+        assert_eq!((good.exit, &good.data["gate"]["status"]), (0, &json!("pass")));
+        assert!(good.meta.snapshot_id.unwrap() > id);
+
+        // Importing what `pqc collect` prints, rather than only its data.
+        let data: Value = serde_json::from_slice(&fs::read(bundle(&dir, at + 2, Some(GOOD))).unwrap()).unwrap();
+        let env = dir.join("envelope.json");
+        fs::write(&env, canonical(&json!({"v": 1, "op": "collect", "exit": 0, "error": null, "meta": {}, "data": data}))).unwrap();
+        assert_eq!(cli(&db, &["fleet", "import", "--host", "web1", env.to_str().unwrap()]).unwrap().exit, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_import_never_passes_an_empty_bundle() {
+        let dir = temp_dir("fleet-empty");
+        let db = dir.join("pqc.db");
+        let ok = cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, now(), None)]).unwrap();
+        assert_eq!((ok.exit, &ok.data["gate"]["status"]), (4, &json!("partial")));
+        let c = &Store::open(&db).unwrap().snapshot(ok.meta.snapshot_id.unwrap()).unwrap().snapshot.coverage[0];
+        assert!(c.gap());
+        assert_eq!((c.check, c.reason), (Check::Scope, Reason::NothingToExamine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_import_refuses_bad_bundles_and_removed_hosts() {
+        let dir = temp_dir("fleet-import-bad");
+        let db = dir.join("pqc.db");
+        let import = |args: &[&str]| fails(&db, &[&["fleet", "import"], args].concat());
+        let good = bundle(&dir, now(), Some(GOOD));
+        let junk = dir.join("junk.json");
+        fs::write(&junk, "{\"hello\":").unwrap();
+        let junk = junk.to_str().unwrap();
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; pqc_core::bundle::MAX_BUNDLE_BYTES + 1]).unwrap();
+        assert_eq!(import(&["--host", "web1", junk]), ("MALFORMED_BUNDLE", 2));
+        assert_eq!(import(&["--host", "web1", big.to_str().unwrap()]), ("BUNDLE_TOO_LARGE", 2));
+        assert_eq!(import(&["--host", "web1", &bundle(&dir, now() + 9999, Some(GOOD))]), ("INVALID_BUNDLE", 2));
+        assert_eq!(import(&["--host", "web1", "/nonexistent/bundle"]), ("INVALID_REQUEST", 2));
+        assert_eq!(import(&["--host", "Web1", &good]), ("INVALID_REQUEST", 2));
+        assert_eq!(import(&[&good]), ("INVALID_REQUEST", 2));
+        assert_eq!(import(&["--host", "web1", &good, &good]), ("USAGE", 2));
+        assert_eq!(import(&["--host", "web1", "--expect-resolved", "abc", &good]), ("INVALID_REQUEST", 2));
+        assert_eq!(import(&["--host", "web1", "--profile", "nope", &good]), ("INVALID_REQUEST", 2));
+        assert!(Store::open(&db).unwrap().list_fleet_hosts(true).unwrap().is_empty());
+
+        cli(&db, &["fleet", "add", "web1"]).unwrap();
+        cli(&db, &["fleet", "remove", "web1"]).unwrap();
+        assert_eq!(import(&["--host", "web1", &good]), ("UNKNOWN_HOST", 2));
+        assert!(Store::open(&db).unwrap().history().unwrap().is_empty());
+
+        // A name this machine's own scans use.
+        let dir2 = temp_dir("fleet-import-own");
+        let db = dir2.join("pqc.db");
+        seed_scan(&mut Store::open(&db).unwrap(), "web1");
+        assert_eq!(fails(&db, &["fleet", "import", "--host", "web1", &good]), ("TARGET_ID_COLLISION", 2));
+        assert!(Store::open(&db).unwrap().list_fleet_hosts(true).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// A standalone scan of `target`, with nothing found.
+    fn seed_scan(store: &mut Store, target: &str) -> i64 {
+        let inv = json!({"v": 1, "targets": [{"id": target, "owner": "ops", "modes": ["local"], "local": {"roots": ["/x"]}}]});
+        let inv = Inventory::parse(&canonical(&inv)).unwrap();
+        let policy = Policy::embedded();
+        let plan = scope::plan(&inv, None, false, &policy.hash).unwrap();
+        let snap = Snapshot::seal(inv.hash(), hash("pqc/plan/v1", &plan), inv.targets.clone(), Evidence::default());
+        let a = evaluate(&snap, policy, Profile::ImmediateHybrid);
+        store.commit_scan(&format!("seed-{target}"), &"h".to_string(), 1_796_250_000, &inv, &plan, &snap, &a).unwrap()
+    }
+
+    #[test]
+    fn fleet_import_can_verify_a_fix() {
+        let dir = temp_dir("fleet-verify");
+        let db = dir.join("pqc.db");
+        let at = now() - 1000;
+        let first = cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, at, Some(WEAK))]).unwrap();
+        let key = first.data["gate"]["open"][0].as_str().unwrap().to_string();
+        let verify = |t: i64, kex: Option<&str>| {
+            let ok = cli(&db, &["fleet", "import", "--host", "web1", "--expect-resolved", &key, &bundle(&dir, t, kex)]).unwrap();
+            assert_eq!(ok.data["expect_resolved"]["finding"], json!(key));
+            (ok.data["expect_resolved"]["outcome"].as_str().unwrap().to_string(), ok.exit)
+        };
+        let is = |o: &str, exit| (o.to_string(), exit);
+        assert_eq!(verify(at - 1, Some(GOOD)), is("STALE_VERIFICATION_EVIDENCE", 4));
+        assert_eq!(verify(at + 1, Some(WEAK)), is("STILL_PRESENT", 3));
+        assert_eq!(verify(at + 2, None), is("UNOBSERVED", 4));
+        assert_eq!(verify(at + 3, Some(GOOD)), is("RESOLVED", 0));
+        assert_eq!(verify(at + 3, Some(GOOD)), is("STALE_VERIFICATION_EVIDENCE", 4));
+        // Every one of them was saved, whatever it showed.
+        assert_eq!(Store::open(&db).unwrap().history().unwrap().len(), 5);
+
+        let d = cli(&db, &["diff", "--host", "web1"]).unwrap();
+        assert_eq!((d.exit, &d.data["host"], &d.data["profile"]), (0, &json!("web1"), &json!("IMMEDIATE_HYBRID")));
+        let changes = d.data["changes"].as_array().unwrap();
+        assert!(changes.iter().all(|c| c["vantage"] == "local"));
+        assert!(changes.iter().any(|c| c["change"] == "introduced"), "{changes:?}");
+        let d = cli(&db, &["diff", "--host", "web1", "--vantage", "local", "--from", "1", "--to", "5", "--profile", "IMMEDIATE_HYBRID"]).unwrap();
+        assert!(d.data["changes"].as_array().unwrap().iter().any(|c| c["key"] == json!(key) && c["change"] == "resolved"), "{}", d.data);
+
+        // Newer than the problem, but too old to describe the host now.
+        let dir2 = temp_dir("fleet-verify-old");
+        let db = dir2.join("pqc.db");
+        let day = 86400;
+        cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir2, now() - 9 * day, Some(WEAK))]).unwrap();
+        let ok = cli(&db, &["fleet", "import", "--host", "web1", "--expect-resolved", &key, &bundle(&dir2, now() - 8 * day, Some(GOOD))]).unwrap();
+        assert_eq!((&ok.data["expect_resolved"]["outcome"], ok.exit), (&json!("STALE_VERIFICATION_EVIDENCE"), 4));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn diff_arguments_are_checked() {
+        let dir = temp_dir("diff-args");
+        let db = dir.join("pqc.db");
+        for h in ["web1", "web2"] {
+            cli(&db, &["fleet", "import", "--host", h, &bundle(&dir, now(), Some(GOOD))]).unwrap();
+        }
+        let diff = |args: &[&str]| fails(&db, &[&["diff"], args].concat());
+        assert_eq!(diff(&["--host", "web1", "--from", "1", "--to", "2"]), ("HOST_MISMATCH", 2));
+        assert_eq!(diff(&["--host", "web1", "--from", "1", "--to", "1", "--vantage", "probe"]), ("VANTAGE_MISMATCH", 2));
+        assert_eq!(diff(&["--host", "web1", "--from", "1"]), ("INVALID_REQUEST", 2));
+        assert_eq!(diff(&["--host", "web1", "--vantage", "both"]), ("INVALID_REQUEST", 2));
+        assert_eq!(diff(&["--host", "nope"]), ("UNKNOWN_HOST", 2));
+        assert_eq!(diff(&["--from", "1", "--to", "2", "--profile", "IMMEDIATE_HYBRID", "--vantage", "local"]), ("INVALID_REQUEST", 2));
+        // Without a host, as before.
+        assert_eq!(diff(&["--from", "1", "--to", "2"]), ("INVALID_REQUEST", 2));
+        assert!(cli(&db, &["diff", "--from", "1", "--to", "2", "--profile", "IMMEDIATE_HYBRID"]).unwrap().data["from"].is_string());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_about_this_machine_ignore_the_fleet() {
+        let dir = temp_dir("unscoped");
+        let db = dir.join("pqc.db");
+        cli(&db, &["fleet", "import", "--host", "web1", &bundle(&dir, now(), Some(WEAK))]).unwrap();
+        assert_eq!(fails(&db, &["report"]), ("SNAPSHOT_NOT_FOUND", 2));
+        assert_eq!(fails(&db, &["prompt"]), ("SNAPSHOT_NOT_FOUND", 2));
+        assert_eq!(cli(&db, &["show", "history"]).unwrap().data, json!({"entries": []}));
+        assert_eq!(cli(&db, &["show", "inventory"]).unwrap().data, json!({"targets": []}));
+
+        let mine = seed_snapshot(&mut Store::open(&db).unwrap(), "r1", 1_796_250_000, "ssh-key:ssh-ed25519");
+        assert_eq!(cli(&db, &["report"]).unwrap().meta.snapshot_id, Some(mine));
+        assert_eq!(cli(&db, &["prompt"]).unwrap().meta.snapshot_id, Some(mine));
+        let history = cli(&db, &["show", "history"]).unwrap().data;
+        assert_eq!(history["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(history["entries"][0]["snapshot_id"], mine);
+        let inv = cli(&db, &["show", "inventory"]).unwrap().data;
+        assert_eq!((inv["targets"].as_array().unwrap().len(), &inv["targets"][0]["id"]), (1, &json!("this-machine")));
+        // A remote snapshot can still be asked for.
+        assert_eq!(cli(&db, &["report", "--snapshot", "1"]).unwrap().meta.snapshot_id, Some(1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

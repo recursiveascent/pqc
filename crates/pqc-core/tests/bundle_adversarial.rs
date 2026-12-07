@@ -8,7 +8,7 @@ use pqc_core::evidence::{
     Reason, Role, ServiceBinding, Snapshot, SoftwareProduct, SoftwareProvenance, context,
 };
 use pqc_core::fleet::{FleetHost, HostMode, Vantage};
-use pqc_core::policy::{Policy, evaluate};
+use pqc_core::policy::{GateStatus, Policy, evaluate};
 use pqc_core::scope::{self, Endpoint, Inventory, LocalSpec, Mode, Target, Transport, WebConfig, WebServer};
 use pqc_core::store::Store;
 use pqc_core::{Profile, Verdict, canonical, hash, sha256_hex};
@@ -862,4 +862,25 @@ fn ssh_server() -> u16 {
         }
     });
     port
+}
+
+/// A host that reports nothing has not been shown to be safe.
+#[test]
+fn an_empty_bundle_is_incomplete() {
+    let gate = |b: &CollectBundle| {
+        let m = import(b).unwrap();
+        let a = evaluate(&m.snapshot, Policy::embedded(), Profile::ImmediateHybrid);
+        (m, pqc_core::policy::disposition(&a, &[], NOW, false).status)
+    };
+    let mut b = sample_bundle(vec![]);
+    let (m, status) = gate(&b);
+    assert_eq!((m.snapshot.coverage.len(), status), (1, GateStatus::Pass));
+
+    b.coverage.clear();
+    let (m, status) = gate(&b);
+    assert_eq!(status, GateStatus::Partial);
+    let [c] = &m.snapshot.coverage[..] else { panic!("{:?}", m.snapshot.coverage) };
+    assert_eq!((c.target.as_str(), c.check, c.required, c.complete, c.reason), ("web1", Check::Scope, true, false, Reason::NothingToExamine));
+    assert_eq!(m.snapshot.evidence_hash, hash("pqc/evidence/v1", &(&m.snapshot.observations, &m.snapshot.coverage)));
+    assert_eq!(m.digest, hash("pqc/bundle/v1", &b));
 }

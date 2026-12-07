@@ -84,6 +84,10 @@ pub struct DecisionInput {
     pub rationale: String,
 }
 
+/// Selects snapshots that are not a remote host's.
+const LOCAL_ONLY: &str = "id NOT IN (SELECT hs.snapshot_id FROM host_snapshot hs JOIN fleet_host h ON h.id = hs.host_id
+                                     WHERE h.mode <> 'local')";
+
 fn j(v: &impl Serialize) -> String {
     String::from_utf8(canonical(v)).expect("canonical JSON is UTF-8")
 }
@@ -157,6 +161,19 @@ impl Store {
             .optional()?
         {
             return if &h == request_hash { Ok(id) } else { Err(StoreError::Conflict("REQUEST_ID_CONFLICT")) };
+        }
+        // A decision about a remote host must not apply to this machine.
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM host_snapshot hs JOIN fleet_host h ON h.id = hs.host_id JOIN snapshot s ON s.id = hs.snapshot_id,
+                 json_each(s.inventory, '$.targets') t
+               WHERE h.mode <> 'local'
+                 AND json_extract(t.value, '$.id') IN (SELECT value FROM json_each(?1)))",
+            [j(&plan.targets)],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict("TARGET_ID_COLLISION"));
         }
         let id = insert_scan(&tx, request_id, request_hash, captured_at, inventory, plan, snap, assessment)?;
         tx.commit()?;
@@ -280,14 +297,22 @@ impl Store {
 
     /// `history` without other machines' snapshots.
     pub fn local_only_history(&self) -> R<Vec<HistoryEntry>> {
-        self.history_where(
-            "id NOT IN (SELECT hs.snapshot_id FROM host_snapshot hs JOIN fleet_host h ON h.id = hs.host_id
-                        WHERE h.mode <> 'local')",
-        )
+        self.history_where(LOCAL_ONLY)
     }
 
     pub fn targets(&self) -> R<Vec<Target>> {
-        let mut stmt = self.conn.prepare("SELECT spec FROM target ORDER BY id")?;
+        self.targets_where("TRUE")
+    }
+
+    /// `targets` without those only seen in other machines' snapshots.
+    pub fn local_targets(&self) -> R<Vec<Target>> {
+        self.targets_where(&format!(
+            "id IN (SELECT t.value FROM (SELECT plan FROM snapshot WHERE {LOCAL_ONLY}) s, json_each(s.plan, '$.targets') t)"
+        ))
+    }
+
+    fn targets_where(&self, filter: &str) -> R<Vec<Target>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT spec FROM target WHERE {filter} ORDER BY id"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = vec![];
         for s in rows {
@@ -404,12 +429,24 @@ impl Store {
 /// Fleet roster and per-host snapshots.
 impl Store {
     /// Add a host, or update it if it is already in the roster. The time it
-    /// was first added is kept.
+    /// was first added is kept. A host is this machine or it is not: changing
+    /// that would mix up the two machines' histories and decisions.
     pub fn upsert_fleet_host(&mut self, h: &FleetHost) -> R<()> {
         if !valid_host_id(&h.id) {
             return Err(StoreError::Invalid(format!("invalid host id {:?}", h.id)));
         }
-        self.conn.execute(
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was: Option<String> =
+            tx.query_row("SELECT mode FROM fleet_host WHERE id = ?1", [&h.id], |r| r.get(0)).optional()?;
+        let local = h.mode == HostMode::Local;
+        if was.is_some_and(|m| (m == HostMode::Local.as_str()) != local) {
+            return Err(StoreError::Conflict("HOST_MODE_CONFLICT"));
+        }
+        // Nothing could be committed for it.
+        if !local && standalone_has(&tx, &j(&[&h.id]))? {
+            return Err(StoreError::Conflict("TARGET_ID_COLLISION"));
+        }
+        tx.execute(
             "INSERT INTO fleet_host(id, ssh_target, mode, probe_endpoints, default_sudo, remote_bin, active, added_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET ssh_target = excluded.ssh_target, mode = excluded.mode,
@@ -420,6 +457,7 @@ impl Store {
                 h.added_at
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -496,7 +534,8 @@ impl Store {
 
     /// `commit_scan` for a rostered host. Committing a bundle the host has
     /// already had imported returns the existing snapshot. Target IDs belong
-    /// to the first host that commits them.
+    /// to the first host that commits them. Standalone scans are the local
+    /// host's, so it alone may share targets with them.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_host_snapshot_with_meta(
         &mut self,
@@ -537,7 +576,10 @@ impl Store {
         if let Some((id, same)) = committed {
             return if same { Ok(id) } else { Err(StoreError::Conflict("REQUEST_ID_CONFLICT")) };
         }
-        require_host(&tx, host_id)?;
+        let mode: String = tx
+            .query_row("SELECT mode FROM fleet_host WHERE id = ?1", [host_id], |r| r.get(0))
+            .optional()?
+            .ok_or(StoreError::NotFound("UNKNOWN_HOST"))?;
         // Ownership is read from inventories, so evidence must stay within its own.
         let claimed: BTreeSet<&str> = inventory.targets.iter().map(|t| t.id.as_str()).collect();
         let mut observed = snap.observations.iter().map(|o| &o.target).chain(snap.coverage.iter().map(|c| &c.target));
@@ -553,7 +595,7 @@ impl Store {
             params![host_id, j(&claimed)],
             |r| r.get(0),
         )?;
-        if taken {
+        if taken || mode != HostMode::Local.as_str() && standalone_has(&tx, &j(&claimed))? {
             return Err(StoreError::Conflict("TARGET_ID_COLLISION"));
         }
         let id = insert_scan(&tx, request_id, request_hash, captured_at, inventory, plan, snap, assessment)?;
@@ -609,6 +651,18 @@ fn require_host(tx: &rusqlite::Transaction, id: &str) -> R<()> {
     tx.query_row("SELECT 1 FROM fleet_host WHERE id = ?1", [id], |_| Ok(()))
         .optional()?
         .ok_or(StoreError::NotFound("UNKNOWN_HOST"))
+}
+
+/// Whether a scan made outside the fleet examined any of these targets, a
+/// JSON array of IDs.
+fn standalone_has(tx: &rusqlite::Transaction, targets: &str) -> R<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM snapshot s, json_each(s.plan, '$.targets') t
+           WHERE s.id NOT IN (SELECT snapshot_id FROM host_snapshot) AND t.value IN (SELECT value FROM json_each(?1)))",
+        [targets],
+        |r| r.get(0),
+    )?)
 }
 
 fn parse_vantage(s: &str) -> R<Vantage> {

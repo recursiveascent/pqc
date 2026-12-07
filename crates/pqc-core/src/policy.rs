@@ -602,22 +602,41 @@ pub struct DiffEntry {
     pub after: Option<Finding>,
 }
 
+/// The targets and contexts an assessment's evidence covers completely.
+struct Covered<'a>(BTreeSet<(&'a str, &'a str)>);
+
+impl<'a> Covered<'a> {
+    fn by(a: &'a Assessment) -> Covered<'a> {
+        // Any unfinished check, required or not (a corrupt `.pub` file parses
+        // as optional), leaves open what is there.
+        let gaps: BTreeSet<(&str, &str)> =
+            a.coverage.iter().filter(|c| !c.complete).map(|c| (c.target.as_str(), c.context.as_str())).collect();
+        let covered = a
+            .coverage
+            .iter()
+            .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead | Check::Scope))
+            .map(|c| (c.target.as_str(), c.context.as_str()))
+            .filter(|k| !gaps.contains(k));
+        Covered(covered.collect())
+    }
+
+    /// Whether the finding would have been seen wherever it was before.
+    fn all_of(&self, f: &Finding) -> bool {
+        std::iter::once(&f.context).chain(&f.contexts).all(|c| self.0.contains(&(f.target.as_str(), c.as_str())))
+    }
+}
+
+/// Whether `a` rests on a complete reading of every context of `f`, a finding
+/// of an earlier assessment, so that `f` being absent means it is gone.
+pub fn covers(a: &Assessment, f: &Finding) -> bool {
+    Covered::by(a).all_of(f)
+}
+
 /// Compare two assessments made under the same policy and profile. A
 /// finding is `resolved` only when the later snapshot has complete coverage
 /// of its (every) context; otherwise it is `unobserved`.
 pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
-    // A finding is resolved only where the later scan read the same source
-    // completely; any unfinished check there, required or not (a corrupt
-    // `.pub` file parses as optional), leaves the question unanswered.
-    let gaps: BTreeSet<(&str, &str)> =
-        to.coverage.iter().filter(|c| !c.complete).map(|c| (c.target.as_str(), c.context.as_str())).collect();
-    let covered: BTreeSet<(&str, &str)> = to
-        .coverage
-        .iter()
-        .filter(|c| c.complete && matches!(c.check, Check::FileRead | Check::EndpointProbe | Check::RootRead | Check::Scope))
-        .map(|c| (c.target.as_str(), c.context.as_str()))
-        .filter(|k| !gaps.contains(k))
-        .collect();
+    let covered = Covered::by(to);
     let before: BTreeMap<&str, &Finding> = from.findings.iter().map(|f| (f.key.as_str(), f)).collect();
     let after: BTreeMap<&str, &Finding> = to.findings.iter().map(|f| (f.key.as_str(), f)).collect();
     let keys: BTreeSet<&str> = before.keys().chain(after.keys()).copied().collect();
@@ -627,12 +646,7 @@ pub fn diff(from: &Assessment, to: &Assessment) -> Vec<DiffEntry> {
             let (b, a) = (before.get(k).copied(), after.get(k).copied());
             let change = match (b, a) {
                 (None, Some(_)) => Change::Introduced,
-                (Some(b), None)
-                    if covered.contains(&(b.target.as_str(), b.context.as_str()))
-                        && b.contexts.iter().all(|c| covered.contains(&(b.target.as_str(), c.as_str()))) =>
-                {
-                    Change::Resolved
-                }
+                (Some(b), None) if covered.all_of(b) => Change::Resolved,
                 (Some(_), None) => Change::Unobserved,
                 (Some(b), Some(a)) if badness(a) < badness(b) => Change::Worsened,
                 (Some(b), Some(a)) if badness(a) > badness(b) => Change::Improved,
