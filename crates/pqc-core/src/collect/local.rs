@@ -4,26 +4,176 @@
 //! passphrases or decrypts; private sections are not parsed.
 
 use super::read_string;
-use crate::evidence::{Binding, Check, Evidence, Facts, Outcome, Reason, Role, Axis, context};
+use crate::evidence::{
+    Axis, Binding, Check, Coverage, Evidence, Facts, KeyMaterial, Observation, ObservationSource, Outcome, Reason, Role,
+    ServiceBinding, SoftwareProduct, SoftwareProvenance, context,
+};
 use crate::policy::Policy;
-use crate::scope::{LIMITS, LocalSpec};
+use crate::scope::{LIMITS, LocalSpec, valid_dns_name};
 use crate::{H, sha256_hex};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+
+/// Logical location of `sshd -T` settings held in the inventory itself.
+const SSHD_T_LOCATOR: &str = "sshd://effective-config";
+/// Logical location of `ssh -G` settings held in the inventory itself.
+const SSH_G_LOCATOR: &str = "ssh://effective-client-config";
+
+/// The `sshd -T` settings discovery and `sshd_t` use.
+pub(crate) const SSHD_T_SETTINGS: &[&str] = &[
+    "port",
+    "kexalgorithms",
+    "pubkeyacceptedalgorithms",
+    "pubkeyacceptedkeytypes",
+    "hostkeyalgorithms",
+    "hostkey",
+    "trustedusercakeys",
+    "authorizedkeyscommand",
+    "authorizedkeysfile",
+];
+/// The `ssh -G` settings `ssh_g` uses.
+pub(crate) const SSH_G_SETTINGS: &[&str] = &["kexalgorithms"];
+
+/// Where one observation came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ObservationMeta {
+    pub source: ObservationSource,
+    /// Set exactly when the observation is of a key.
+    pub key_material: Option<KeyMaterial>,
+}
+
+/// What collection learned beyond the evidence itself. Kept apart so it does
+/// not change observation IDs.
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct LocalMeta {
+    /// By observation ID; every collected observation has an entry.
+    pub observations: BTreeMap<H, ObservationMeta>,
+    /// `listener_index` is always `None` here: listeners are not known yet.
+    pub service_bindings: Vec<ServiceBinding>,
+}
+
+impl LocalMeta {
+    pub(crate) fn extend(&mut self, other: LocalMeta) {
+        self.observations.extend(other.observations);
+        self.service_bindings.extend(other.service_bindings);
+    }
+
+    /// Record observations whose keys are all public.
+    pub(crate) fn record_public(&mut self, source: ObservationSource, observations: &[Observation]) {
+        for o in observations {
+            let key_material = matches!(o.facts, Facts::Key { .. }).then_some(KeyMaterial::PublicOnlyReference);
+            self.observations.insert(o.id.clone(), ObservationMeta { source, key_material });
+        }
+    }
+}
+
+/// One configuration block's claim on a TCP port.
+pub(crate) struct Served {
+    /// None when the configuration does not say which port.
+    port: Option<u16>,
+    /// Exact TLS server names the block answers to; None stands for any other.
+    names: Vec<Option<String>>,
+    /// Explicitly marked as the port's default.
+    default: bool,
+}
+
+impl Served {
+    pub(crate) fn new<'n>(port: Option<u16>, names: impl IntoIterator<Item = &'n str>, default: bool) -> Served {
+        let mut out = vec![];
+        for n in names {
+            let n = n.to_ascii_lowercase();
+            let name = (valid_dns_name(&n) && n.parse::<IpAddr>().is_err()).then_some(n);
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        if out.is_empty() {
+            out.push(None);
+        }
+        Served { port, names: out, default }
+    }
+}
+
+/// The ports one daemon's configuration claims.
+struct Service {
+    source: ObservationSource,
+    /// All of the configuration was read.
+    complete: bool,
+    served: Vec<Served>,
+}
+
+/// Work out which configuration governs each port. A binding is ambiguous
+/// when another block might answer there instead.
+fn service_bindings(services: &[Service]) -> Vec<ServiceBinding> {
+    let mut out = vec![];
+    for (i, s) in services.iter().enumerate() {
+        let complete = s.complete && s.served.iter().all(|v| v.port.is_some());
+        // nginx and Apache fall back to a port's first block.
+        let first_wins = matches!(s.source, ObservationSource::WebNginx | ObservationSource::WebApache);
+        for (j, v) in s.served.iter().enumerate() {
+            let Some(port) = v.port else { continue };
+            // Only one daemon can own a port, and which one is unknown.
+            let contested =
+                services.iter().enumerate().any(|(k, o)| k != i && o.served.iter().any(|w| w.port == Some(port)));
+            let rivals: Vec<(usize, &Served)> =
+                s.served.iter().enumerate().filter(|(k, w)| *k != j && w.port == Some(port)).collect();
+            let default_server = rivals.is_empty()
+                || v.default
+                || first_wins && rivals.iter().all(|(k, w)| *k > j && !w.default);
+            for name in &v.names {
+                let unique = rivals.is_empty() || name.is_some() && rivals.iter().all(|(_, w)| !w.names.contains(name));
+                out.push(ServiceBinding {
+                    listener_index: None,
+                    source: s.source,
+                    port,
+                    sni: name.clone(),
+                    default_server,
+                    ambiguous: !complete || contested || !unique,
+                });
+            }
+        }
+    }
+    out
+}
 
 struct Ctx<'a> {
     target: &'a str,
     policy: &'a Policy,
     roots: Vec<PathBuf>,
     ev: &'a mut Evidence,
+    /// What is being read now.
+    source: ObservationSource,
+    meta: LocalMeta,
+    services: Vec<Service>,
 }
 
-pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut Evidence) {
-    let mut c = Ctx { target, policy, roots: vec![], ev };
+impl Ctx<'_> {
+    /// Record an observation that is not of a key; see `key_obs`.
+    fn observe(&mut self, ctx: &H, loc: &str, role: Role, facts: Facts) {
+        self.observe_as(ctx, loc, role, facts, None);
+    }
+
+    fn observe_as(&mut self, ctx: &H, loc: &str, role: Role, facts: Facts, key_material: Option<KeyMaterial>) {
+        let id = self.ev.observe(self.target, ctx, loc, role, facts);
+        self.meta.observations.insert(id, ObservationMeta { source: self.source, key_material });
+    }
+}
+
+pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut Evidence) -> LocalMeta {
+    let mut c = Ctx {
+        target,
+        policy,
+        roots: vec![],
+        ev,
+        source: ObservationSource::OpensshClient,
+        meta: LocalMeta::default(),
+        services: vec![],
+    };
     let mut walks = vec![];
     for (p, trust) in spec.roots.iter().map(|p| (p, false)).chain(spec.trust_stores.iter().map(|p| (p, true))) {
         let ctx = context("root", &[&p.to_string_lossy()]);
@@ -49,6 +199,12 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
     if let Some(p) = &spec.ssh_g {
         ssh_g(&mut c, p);
     }
+    if let Some(text) = &spec.sshd_t_inline {
+        sshd_t_text(&mut c, &context("sshd-t", &[SSHD_T_LOCATOR]), SSHD_T_LOCATOR, text);
+    }
+    if let Some(text) = &spec.ssh_g_inline {
+        ssh_g_text(&mut c, &context("ssh-g", &[SSH_G_LOCATOR]), SSH_G_LOCATOR, text);
+    }
     for p in &spec.wireguard {
         wireguard(&mut c, p);
     }
@@ -62,21 +218,27 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         git_config(&mut c, p);
     }
     for w in &spec.web {
-        super::webconf::collect(target, w.server, &w.config, policy, c.ev);
+        let (observed, covered) = (c.ev.observations.len(), c.ev.coverage.len());
+        let served = super::webconf::collect(target, w.server, &w.config, policy, c.ev);
+        let source = w.server.source();
+        c.meta.record_public(source, &c.ev.observations[observed..]);
+        let complete = !c.ev.coverage[covered..].iter().any(Coverage::gap);
+        c.services.push(Service { source, complete, served });
     }
     if spec.tailscale || spec.tailscale_version.is_some() {
+        c.source = ObservationSource::VpnTailscale;
         let ctx = context("tailscale", &[]);
         if let Some(version) = &spec.tailscale_version {
-            c.ev.observe(target, &ctx, "tailscale", Role::Software, Facts::Software {
-                product: "TAILSCALE".into(),
-                version: version.clone(),
-                provenance: "tailscale-status".into(),
-            });
+            c.observe(&ctx, "tailscale", Role::Software, Facts::software(
+                SoftwareProduct::Tailscale,
+                version.clone(),
+                SoftwareProvenance::TailscaleStatus,
+            ));
         }
         let supports_pq = spec.tailscale_version.as_deref().is_some_and(tailscale_supports_pqc);
         let raw = if supports_pq { "tailscale-mlkem768x25519" } else { "wireguard" };
         let alg = c.policy.recognize("vpn-kex", raw);
-        c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
+        c.observe(&ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
             row: "tailscale".into(),
             axis: Axis::Kex,
             offered: vec![],
@@ -84,13 +246,13 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
             outcome: Outcome::Configured,
         });
         if supports_pq && let Some(n) = spec.tailscale_classical_peers.filter(|&n| n > 0) {
-            c.ev.observe(target, &ctx, "tailscale", Role::Software, Facts::Software {
-                product: "TAILSCALE_CLASSICAL_PEERS".into(),
-                version: vec![n],
-                provenance: "tailscale-status".into(),
-            });
+            c.observe(&ctx, "tailscale", Role::Software, Facts::software(
+                SoftwareProduct::TailscaleClassicalPeers,
+                vec![n],
+                SoftwareProvenance::TailscaleStatus,
+            ));
             let peer_alg = c.policy.recognize("vpn-kex", "tailscale-peer-classical");
-            c.ev.observe(target, &ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
+            c.observe(&ctx, "tailscale", Role::ManagedVpnKex, Facts::Offer {
                 row: "tailscale-peer".into(),
                 axis: Axis::Kex,
                 offered: vec![],
@@ -105,6 +267,8 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         && spec.authorized_keys.is_empty()
         && spec.sshd_t.is_none()
         && spec.ssh_g.is_none()
+        && spec.sshd_t_inline.is_none()
+        && spec.ssh_g_inline.is_none()
         && spec.wireguard.is_empty()
         && spec.openvpn.is_empty()
         && spec.strongswan.is_empty()
@@ -116,6 +280,9 @@ pub(crate) fn collect(target: &str, spec: &LocalSpec, policy: &Policy, ev: &mut 
         let ctx = context("local-scope", &[target]);
         c.ev.cover(target, &ctx, target, Check::Scope, true, false, Reason::NothingToExamine);
     }
+    let mut meta = c.meta;
+    meta.service_bindings = service_bindings(&c.services);
+    meta
 }
 
 /// Tailscale 1.106.3 (2026-12-02) is the first stable release with
@@ -237,6 +404,7 @@ fn file(c: &mut Ctx, path: &Path, trust_set: Option<&H>) {
     };
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let role = if name.starts_with("ssh_host_") { Role::SshHostKey } else { Role::SshClientKey };
+    c.source = if trust_set.is_some() { ObservationSource::X509Store } else { ObservationSource::X509File };
     let recognized = if let Some(set) = trust_set {
         certificates(c, &ctx, &loc, &bytes, Role::X509Anchor, Binding::Accepted, Some(set))
     } else if AUTHORIZED.contains(&name.as_str()) {
@@ -292,6 +460,8 @@ pub(crate) struct KeyInfo {
     pub algorithm: String,
     pub bits: Option<u32>,
     pub fingerprint: H,
+    /// Whether it was read from a file holding the private key.
+    material: KeyMaterial,
 }
 
 fn mpint_bits(n: &[u8]) -> u32 {
@@ -323,7 +493,8 @@ pub(crate) fn key_blob(policy: &Policy, declared: Option<&str>, blob: &[u8]) -> 
         }
         _ => None,
     };
-    Some(KeyInfo { algorithm: policy.recognize("ssh-key", t), bits, fingerprint: sha256_hex(blob) })
+    let algorithm = policy.recognize("ssh-key", t);
+    Some(KeyInfo { algorithm, bits, fingerprint: sha256_hex(blob), material: KeyMaterial::PublicOnlyReference })
 }
 
 /// `type base64 [comment]` with the type matching the blob.
@@ -349,13 +520,8 @@ fn skip_options(line: &str) -> &str {
 }
 
 fn key_obs(c: &mut Ctx, ctx: &H, loc: &str, role: Role, k: KeyInfo, binding: Binding, set: Option<H>) {
-    c.ev.observe(
-        c.target,
-        ctx,
-        loc,
-        role,
-        Facts::Key { algorithm: k.algorithm, bits: k.bits, fingerprint: k.fingerprint, binding, set },
-    );
+    let facts = Facts::Key { algorithm: k.algorithm, bits: k.bits, fingerprint: k.fingerprint, binding, set };
+    c.observe_as(ctx, loc, role, facts, Some(k.material));
 }
 
 fn content_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -366,6 +532,7 @@ fn content_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 fn authorized_keys(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
+    c.source = ObservationSource::OpensshServer;
     for (n, line) in content_lines(text) {
         let lloc = format!("{loc}:{n}");
         match key_fields(c.policy, line).or_else(|| key_fields(c.policy, skip_options(line))) {
@@ -377,6 +544,7 @@ fn authorized_keys(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
 }
 
 fn known_hosts(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
+    c.source = ObservationSource::OpensshClient;
     for (n, line) in content_lines(text) {
         let lloc = format!("{loc}:{n}");
         let (marker, rest) = match line.strip_prefix('@') {
@@ -404,7 +572,13 @@ fn known_hosts(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
     true
 }
 
+/// The program that uses an SSH key file.
+fn ssh_source(role: Role) -> ObservationSource {
+    if role == Role::SshHostKey { ObservationSource::OpensshServer } else { ObservationSource::OpensshClient }
+}
+
 fn public_key_file(c: &mut Ctx, ctx: &H, loc: &str, text: &str, role: Role) -> bool {
+    c.source = ssh_source(role);
     let Some(line) = content_lines(text).next().map(|(_, l)| l) else { return false };
     match key_fields(c.policy, line) {
         Some(k) => key_obs(c, ctx, loc, role, k, Binding::Unbound, None),
@@ -416,6 +590,7 @@ fn public_key_file(c: &mut Ctx, ctx: &H, loc: &str, text: &str, role: Role) -> b
 /// OpenSSH private key container: read only the unencrypted outer public
 /// key list (PROTOCOL.key). The private section is never parsed.
 fn openssh_private(c: &mut Ctx, ctx: &H, loc: &str, text: &str, role: Role) -> bool {
+    c.source = ssh_source(role);
     let body: String = text.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
     let mut blob = B64.decode(body.as_bytes()).unwrap_or_default();
     let keys = (|| {
@@ -434,7 +609,8 @@ fn openssh_private(c: &mut Ctx, ctx: &H, loc: &str, text: &str, role: Role) -> b
     wipe(&mut body.into_bytes());
     match keys {
         Some(keys) => {
-            for k in keys {
+            for mut k in keys {
+                k.material = KeyMaterial::PrivateKeyContainer;
                 key_obs(c, ctx, loc, role, k, Binding::Unbound, None);
             }
             c.ev.cover(c.target, ctx, loc, Check::ArtifactParse, false, true, Reason::OuterPublicUnverified);
@@ -462,7 +638,7 @@ pub(crate) fn x509_key(policy: &Policy, der: &[u8]) -> Option<KeyInfo> {
         _ if oid == "1.2.840.113549.1.1.10" => rsa_modulus_bits(&spki.subject_public_key.data),
         _ => None,
     };
-    Some(KeyInfo { algorithm, bits, fingerprint: sha256_hex(spki.raw) })
+    Some(KeyInfo { algorithm, bits, fingerprint: sha256_hex(spki.raw), material: KeyMaterial::PublicOnlyReference })
 }
 
 /// Modulus size from a DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, ... }`.
@@ -523,7 +699,7 @@ fn certificates(
     true
 }
 
-/// Effective server configuration captured with `sshd -T`.
+/// A file of captured `sshd -T` output.
 fn sshd_t(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
     let ctx = context("sshd-t", &[&loc]);
@@ -534,22 +710,30 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
             return;
         }
     };
+    sshd_t_text(c, &ctx, &loc, &text);
+}
+
+/// Effective server configuration captured with `sshd -T`.
+fn sshd_t_text(c: &mut Ctx, ctx: &H, loc: &str, text: &str) {
+    c.source = ObservationSource::OpensshServer;
     let complete = text.lines().any(|l| l.starts_with("kexalgorithms "));
-    c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, complete, if complete { Reason::Ok } else { Reason::ParseError });
+    let mut ports: Vec<u16> = vec![];
+    c.ev.cover(c.target, ctx, loc, Check::FileRead, true, complete, if complete { Reason::Ok } else { Reason::ParseError });
     let mut host_algs: Option<BTreeSet<String>> = None;
     let mut host_keys = vec![];
     for line in text.lines() {
         let Some((k, v)) = line.trim().split_once(' ') else { continue };
         let list = || v.trim().split(',').filter(|s| !s.is_empty());
         match k {
+            "port" => ports.extend(v.trim().parse::<u16>().ok().filter(|p| !ports.contains(p))),
             "kexalgorithms" => {
                 for a in list() {
-                    offer(c, &ctx, &loc, Role::SshKex, Axis::Kex, c.policy.recognize("ssh-kex", a));
+                    offer(c, ctx, loc, Role::SshKex, Axis::Kex, c.policy.recognize("ssh-kex", a));
                 }
             }
             "pubkeyacceptedalgorithms" | "pubkeyacceptedkeytypes" => {
                 for a in list() {
-                    offer(c, &ctx, &loc, Role::SshUserAuth, Axis::SignatureAlgorithm, c.policy.recognize("ssh-sig", a));
+                    offer(c, ctx, loc, Role::SshUserAuth, Axis::SignatureAlgorithm, c.policy.recognize("ssh-sig", a));
                 }
             }
             "hostkeyalgorithms" => {
@@ -561,11 +745,13 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
             "hostkey" => host_keys.push(PathBuf::from(v.trim())),
             "trustedusercakeys" if v.trim() != "none" => user_ca(c, Path::new(v.trim())),
             "authorizedkeyscommand" if v.trim() != "none" => {
-                c.ev.cover(c.target, &ctx, "sshd AuthorizedKeysCommand", Check::FileRead, true, false, Reason::DynamicSource)
+                c.ev.cover(c.target, ctx, "sshd AuthorizedKeysCommand", Check::FileRead, true, false, Reason::DynamicSource)
             }
             _ => {}
         }
     }
+    let served = ports.into_iter().map(|p| Served::new(Some(p), [], true)).collect();
+    c.services.push(Service { source: c.source, complete, served });
     for key in host_keys {
         let pubpath = PathBuf::from(format!("{}.pub", key.display()));
         let ploc = pubpath.to_string_lossy().into_owned();
@@ -586,7 +772,7 @@ fn sshd_t(c: &mut Ctx, path: &Path) {
             c.policy.class(&k.algorithm).is_some_and(|cl| algs.contains(cl))
         });
         let binding = if offered { Binding::Configured } else { Binding::Unbound };
-        key_obs(c, &ctx, &ploc, Role::SshHostKey, k, binding, Some(ctx.clone()));
+        key_obs(c, ctx, &ploc, Role::SshHostKey, k, binding, Some(ctx.clone()));
     }
 }
 
@@ -609,8 +795,7 @@ fn user_ca(c: &mut Ctx, path: &Path) {
     }
 }
 
-/// Effective SSH client configuration captured with `ssh -G`. The order of
-/// `kexalgorithms` is the client's preference.
+/// A file of captured `ssh -G` output.
 fn ssh_g(c: &mut Ctx, path: &Path) {
     let loc = path.to_string_lossy().into_owned();
     let ctx = context("ssh-G", &[&loc]);
@@ -621,13 +806,20 @@ fn ssh_g(c: &mut Ctx, path: &Path) {
             return;
         }
     };
+    ssh_g_text(c, &ctx, &loc, &text);
+}
+
+/// Effective SSH client configuration captured with `ssh -G`. The order of
+/// `kexalgorithms` is the client's preference.
+fn ssh_g_text(c: &mut Ctx, ctx: &H, loc: &str, text: &str) {
+    c.source = ObservationSource::OpensshClient;
     let Some(list) = text.lines().find_map(|l| l.strip_prefix("kexalgorithms ")) else {
-        c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, false, Reason::ParseError);
+        c.ev.cover(c.target, ctx, loc, Check::FileRead, true, false, Reason::ParseError);
         return;
     };
-    c.ev.cover(c.target, &ctx, &loc, Check::FileRead, true, true, Reason::Ok);
+    c.ev.cover(c.target, ctx, loc, Check::FileRead, true, true, Reason::Ok);
     let offered = list.trim().split(',').filter(|a| !a.is_empty()).map(|a| c.policy.recognize("ssh-kex", a)).collect();
-    c.ev.observe(c.target, &ctx, &loc, Role::SshClientKex, Facts::Offer {
+    c.observe(ctx, loc, Role::SshClientKex, Facts::Offer {
         row: "ssh-G".into(),
         axis: Axis::Kex,
         offered,
@@ -639,6 +831,7 @@ fn ssh_g(c: &mut Ctx, path: &Path) {
 /// age identity files: `# public key: age1…` comments precede each
 /// `AGE-SECRET-KEY-…` line. Only the prefix of a secret line is examined.
 fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
+    c.source = ObservationSource::AgeSops;
     let mut public: Option<&str> = None;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -670,7 +863,9 @@ fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
             Some(p) => sha256_hex(p.as_bytes()),
             None => crate::hash("pqc/age-identity/v1", &(loc, i + 1)),
         };
-        let k = KeyInfo { algorithm: c.policy.recognize("age", kind), bits: None, fingerprint };
+        // A plugin's private key is held elsewhere, usually in hardware.
+        let material = if kind == "plugin" { KeyMaterial::PublicOnlyReference } else { KeyMaterial::PrivateKeyContainer };
+        let k = KeyInfo { algorithm: c.policy.recognize("age", kind), bits: None, fingerprint, material };
         key_obs(c, ctx, &lloc, Role::FileEncryptionKey, k, Binding::Accepted, None);
         if mismatch {
             c.ev.cover(c.target, ctx, &lloc, Check::ArtifactParse, false, false, Reason::ParseError);
@@ -682,6 +877,7 @@ fn age_identities(c: &mut Ctx, ctx: &H, loc: &str, text: &str) -> bool {
 /// wg-quick configuration: each `[Peer]` is a separate tunnel whose
 /// handshake is X25519 unless a `PresharedKey` is mixed in.
 fn wireguard(c: &mut Ctx, path: &Path) {
+    c.source = ObservationSource::VpnWireguard;
     let loc = path.to_string_lossy().into_owned();
     let fctx = context("file", &[&loc]);
     let text = match read_bounded(path) {
@@ -708,7 +904,7 @@ fn wireguard(c: &mut Ctx, path: &Path) {
         let lloc = format!("{loc}:{n}");
         let ctx = context("wireguard-peer", &[&lloc]);
         let alg = c.policy.recognize("vpn-kex", if psk { "wireguard-psk" } else { "wireguard" });
-        c.ev.observe(c.target, &ctx, &lloc, Role::VpnKex, Facts::Offer {
+        c.observe(&ctx, &lloc, Role::VpnKex, Facts::Offer {
             row: "wireguard".into(),
             axis: Axis::Kex,
             offered: vec![],
@@ -719,8 +915,7 @@ fn wireguard(c: &mut Ctx, path: &Path) {
 }
 
 fn offer(c: &mut Ctx, ctx: &H, loc: &str, role: Role, axis: Axis, alg: String) {
-    c.ev.observe(
-        c.target,
+    c.observe(
         ctx,
         loc,
         role,
@@ -731,6 +926,7 @@ fn offer(c: &mut Ctx, ctx: &H, loc: &str, role: Role, axis: Axis, alg: String) {
 /// OpenVPN configuration: checks explicit `tls-groups`, `ecdh-curve`,
 /// `tls-version-min`, `tls-crypt` / `tls-crypt-v2`, and `cert`.
 fn openvpn(c: &mut Ctx, path: &Path) {
+    c.source = ObservationSource::VpnOpenvpn;
     let loc = path.to_string_lossy().into_owned();
     let fctx = context("openvpn", &[&loc]);
     let text = match read_bounded(path) {
@@ -813,7 +1009,7 @@ fn openvpn(c: &mut Ctx, path: &Path) {
     for (n, g) in &groups {
         let lloc = format!("{loc}:{n}");
         let alg = c.policy.recognize("tls-group", super::webconf::group_code(g).unwrap_or(g));
-        c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+        c.observe(&fctx, &lloc, Role::VpnKex, Facts::Offer {
             row: "openvpn".into(),
             axis: Axis::Kex,
             offered: vec![],
@@ -823,7 +1019,7 @@ fn openvpn(c: &mut Ctx, path: &Path) {
     }
     if has_tls_crypt && groups.is_empty() {
         let alg = c.policy.recognize("vpn-kex", "openvpn-tls-crypt");
-        c.ev.observe(c.target, &fctx, &loc, Role::VpnKex, Facts::Offer {
+        c.observe(&fctx, &loc, Role::VpnKex, Facts::Offer {
             row: "openvpn".into(),
             axis: Axis::Kex,
             offered: vec![],
@@ -835,7 +1031,7 @@ fn openvpn(c: &mut Ctx, path: &Path) {
         let lloc = format!("{loc}:{n}");
         for v in min..=772 {
             let alg = c.policy.recognize("tls-version", &v.to_string());
-            c.ev.observe(c.target, &fctx, &lloc, Role::TlsVersion, Facts::Offer {
+            c.observe(&fctx, &lloc, Role::TlsVersion, Facts::Offer {
                 row: "openvpn".into(),
                 axis: Axis::Version,
                 offered: vec![],
@@ -961,6 +1157,7 @@ fn strongswan_proposal_kex(proposal: &str) -> Vec<&'static str> {
 /// `proposals` (including RFC 9370 `ke1_mlkem768` / `ke1_mlkem1024` hybrids)
 /// and legacy IKEv1 settings.
 fn strongswan(c: &mut Ctx, path: &Path) {
+    c.source = ObservationSource::VpnStrongswan;
     let loc = path.to_string_lossy().into_owned();
     let fctx = context("strongswan", &[&loc]);
     let text = match read_bounded(path) {
@@ -984,7 +1181,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
                 for prop in val.split(',') {
                     for id in strongswan_proposal_kex(prop) {
                         let alg = c.policy.recognize("vpn-kex", id);
-                        c.ev.observe(c.target, &pctx, &lloc, Role::VpnKex, Facts::Offer {
+                        c.observe(&pctx, &lloc, Role::VpnKex, Facts::Offer {
                             row: "strongswan".into(),
                             axis: Axis::Kex,
                             offered: vec![],
@@ -997,7 +1194,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
             "version" if val == "1" => {
                 let lloc = format!("{loc}:{line_no}");
                 let alg = c.policy.recognize("vpn-kex", "ikev1");
-                c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+                c.observe(&fctx, &lloc, Role::VpnKex, Facts::Offer {
                     row: "strongswan".into(),
                     axis: Axis::Kex,
                     offered: vec![],
@@ -1008,7 +1205,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
             "keyexchange" if val.eq_ignore_ascii_case("ikev1") => {
                 let lloc = format!("{loc}:{line_no}");
                 let alg = c.policy.recognize("vpn-kex", "ikev1");
-                c.ev.observe(c.target, &fctx, &lloc, Role::VpnKex, Facts::Offer {
+                c.observe(&fctx, &lloc, Role::VpnKex, Facts::Offer {
                     row: "strongswan".into(),
                     axis: Axis::Kex,
                     offered: vec![],
@@ -1025,6 +1222,7 @@ fn strongswan(c: &mut Ctx, path: &Path) {
 /// `[gpg] format = ssh` + `[user] signingkey` and records the configured
 /// signing key without decrypting private keys.
 fn git_config(c: &mut Ctx, path: &Path) {
+    c.source = ObservationSource::GitSigning;
     let loc = path.to_string_lossy().into_owned();
     let fctx = context("git-config", &[&loc]);
     let text = match read_bounded(path) {
@@ -1098,7 +1296,11 @@ fn git_config(c: &mut Ctx, path: &Path) {
             wipe(&mut t.into_bytes());
             res
         });
-    if let Some(k) = parsed {
+    if let Some(mut k) = parsed {
+        // `key` beside `key.pub` is the private half, so need not be read.
+        if key_path != pub_candidate && pub_candidate.is_file() && key_path.is_file() {
+            k.material = KeyMaterial::PrivateKeyContainer;
+        }
         key_obs(c, &fctx, &lloc, Role::GitSigningKey, k, Binding::Configured, Some(fctx.clone()));
     }
 }
@@ -1124,8 +1326,8 @@ fn openssh_outer_public(policy: &Policy, text: &str) -> Option<KeyInfo> {
         if n == 0 {
             return None;
         }
-        let blob = read_string(&mut cur)?;
-        key_blob(policy, None, blob)
+        let key = key_blob(policy, None, read_string(&mut cur)?)?;
+        Some(KeyInfo { material: KeyMaterial::PrivateKeyContainer, ..key })
     })();
     wipe(&mut raw);
     res
@@ -1251,6 +1453,7 @@ fn pgp_material_ok(alg: u8, mat: &[u8], v6: bool) -> bool {
 /// Parse OpenPGP public/secret key packet headers (RFC 4880, RFC 9580, RFC 9980).
 /// Only the public-key prefix is read; secret key material is never parsed.
 fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
+    c.source = ObservationSource::Openpgp;
     let mut off = 0usize;
     let mut any = false;
     let mut idx = 0usize;
@@ -1358,9 +1561,13 @@ fn openpgp_packets(c: &mut Ctx, ctx: &H, loc: &str, bytes: &[u8]) -> bool {
             Some(end) => sha256_hex(&body[..end]),
             None => sha256_hex(&body[..body.len().min(64)]),
         };
-        let binding = if matches!(tag, 5 | 7) { Binding::Accepted } else { Binding::Unbound };
+        let (binding, material) = if matches!(tag, 5 | 7) {
+            (Binding::Accepted, KeyMaterial::PrivateKeyContainer)
+        } else {
+            (Binding::Unbound, KeyMaterial::PublicOnlyReference)
+        };
         let lloc = format!("{loc}#{idx}");
-        let k = KeyInfo { algorithm: alg_id, bits, fingerprint };
+        let k = KeyInfo { algorithm: alg_id, bits, fingerprint, material };
         key_obs(c, ctx, &lloc, Role::OpenPgpKey, k, binding, None);
         any = true;
     }

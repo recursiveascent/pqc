@@ -12,7 +12,7 @@ use pqc_core::store::{DecisionInput, Store, StoreError};
 use pqc_core::{Profile, canonical, collect, discover, hash, scope};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -378,10 +378,33 @@ fn state_of(db: &Path) -> &Path {
     db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+/// `O_NOFOLLOW` from `<fcntl.h>`, which std does not expose. An unlisted
+/// target fails to compile rather than silently following symlinks.
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "s390x")))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64")))]
+const O_NOFOLLOW: i32 = 0x8000;
+
+/// Open a lock file, creating it if need be. Run as root against a directory
+/// others can write to, following a planted symlink would let them choose
+/// which file is created, so a symlink is an error.
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 /// Live acquisition is serialized per state directory across processes.
 fn acquire_lock(db: &Path) -> Result<File, Fail> {
     let storage = |e: std::io::Error| Fail { code: "STORAGE_ERROR", exit: 5, retryable: false, field: None, detail: e.to_string() };
-    let f = File::create(state_of(db).join("acquire.lock")).map_err(storage)?;
+    let f = open_lock(&state_of(db).join("acquire.lock")).map_err(storage)?;
     match f.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -520,7 +543,7 @@ fn check(db: &Path, raw: &[String]) -> Result<Ok_, Fail> {
     let _lock = acquire_lock(db)?;
 
     eprintln!("pqc: looking at this machine…");
-    let mut disc = discover::this_machine(state_of(db));
+    let mut disc = discover::this_machine();
     for (arg, label) in &hosts {
         eprintln!("pqc: looking up {label}…");
         for t in discover::named(arg, &owner).map_err(|e| invalid("HOST_UNREACHABLE", e))? {
@@ -957,6 +980,36 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_lock_never_follows_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = temp_dir("lock-symlink");
+        let db = dir.join("pqc.db");
+        let victim = dir.join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        // Planted at an existing file, then at one that would be created.
+        for target in [&victim, &dir.join("absent")] {
+            symlink(target, dir.join("acquire.lock")).unwrap();
+            let e = acquire_lock(&db).unwrap_err();
+            assert_eq!((e.code, e.exit), ("STORAGE_ERROR", 5));
+            assert!(e.detail.contains("symbolic links"), "{}", e.detail);
+            fs::remove_file(dir.join("acquire.lock")).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!dir.join("absent").exists());
+
+        // A hard link is indistinguishable from a lock file, so never truncate.
+        fs::hard_link(&victim, dir.join("acquire.lock")).unwrap();
+        drop(acquire_lock(&db).unwrap());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        fs::remove_file(dir.join("acquire.lock")).unwrap();
+
+        let held = acquire_lock(&db).unwrap();
+        assert_eq!(held.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(acquire_lock(&db).unwrap_err().code, "BUSY");
     }
 
     fn seed_snapshot(store: &mut Store, req_id: &str, captured_at: i64, alg: &str) -> i64 {

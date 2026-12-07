@@ -130,6 +130,12 @@ pub enum Facts {
     },
 }
 
+impl Facts {
+    pub fn software(product: SoftwareProduct, version: Vec<u32>, provenance: SoftwareProvenance) -> Facts {
+        Facts::Software { product: product.as_str().into(), version, provenance: provenance.as_str().into() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -347,10 +353,30 @@ pub enum SoftwareProduct {
     #[serde(rename = "TAILSCALE_CLASSICAL_PEERS")] TailscaleClassicalPeers,
 }
 
+impl SoftwareProduct {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoftwareProduct::Openssh => "OPENSSH",
+            SoftwareProduct::Debian => "DEBIAN",
+            SoftwareProduct::Tailscale => "TAILSCALE",
+            SoftwareProduct::TailscaleClassicalPeers => "TAILSCALE_CLASSICAL_PEERS",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SoftwareProvenance {
     #[serde(rename = "SELF_REPORTED")] SelfReported,
     #[serde(rename = "tailscale-status")] TailscaleStatus,
+}
+
+impl SoftwareProvenance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoftwareProvenance::SelfReported => "SELF_REPORTED",
+            SoftwareProvenance::TailscaleStatus => "tailscale-status",
+        }
+    }
 }
 
 pub fn context(kind: &str, parts: &[&str]) -> H {

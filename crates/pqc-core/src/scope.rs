@@ -74,6 +74,13 @@ pub struct LocalSpec {
     /// Captured `ssh -G` output: the SSH client's effective configuration.
     #[serde(default)]
     pub ssh_g: Option<PathBuf>,
+    /// `sshd -T` settings captured by pqc itself, held in memory so their
+    /// location is the same on every scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sshd_t_inline: Option<String>,
+    /// `ssh -G` settings captured by pqc itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_g_inline: Option<String>,
     /// WireGuard configuration files (wg-quick format).
     #[serde(default)]
     pub wireguard: Vec<PathBuf>,
@@ -251,6 +258,10 @@ impl Inventory {
                     if !valid_path(p) {
                         return Err(err("INVALID_PATH", format!("{}: {}", t.id, p.display())));
                     }
+                }
+                let captures = [&l.sshd_t_inline, &l.ssh_g_inline];
+                if captures.into_iter().flatten().any(|text| text.len() as u64 > LIMITS.max_file_bytes) {
+                    return Err(err("CAPTURE_TOO_LARGE", t.id.clone()));
                 }
                 if l.tailscale_version.as_ref().is_some_and(|v| v.is_empty() || v.len() > 4) {
                     return Err(err("INVALID_TAILSCALE_VERSION", t.id.clone()));

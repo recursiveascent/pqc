@@ -7,7 +7,7 @@
 
 use super::local::key_blob;
 use super::{Pacer, Timed, read_string};
-use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, context};
+use crate::evidence::{Axis, Binding, Check, Evidence, Facts, Outcome, Reason, Role, SoftwareProduct, SoftwareProvenance, context};
 use crate::policy::Policy;
 use crate::scope::LIMITS;
 use aws_lc_rs::{agreement, kem, rand, signature};
@@ -129,16 +129,12 @@ pub(crate) fn record(target: &str, ctx: &crate::H, loc: &str, k: &KexInit, polic
     for a in &k.host_key {
         ev.observe(target, ctx, loc, Role::SshHostKey, offer(Axis::SignatureAlgorithm, policy.recognize("ssh-sig", a)));
     }
-    let software = |product: &str, version: Vec<u32>| Facts::Software {
-        product: product.into(),
-        version,
-        provenance: "SELF_REPORTED".into(),
-    };
+    let software = |product, version| Facts::software(product, version, SoftwareProvenance::SelfReported);
     if let Some(v) = &k.openssh {
-        ev.observe(target, ctx, loc, Role::Software, software("OPENSSH", v.clone()));
+        ev.observe(target, ctx, loc, Role::Software, software(SoftwareProduct::Openssh, v.clone()));
     }
     if let Some(d) = k.debian {
-        ev.observe(target, ctx, loc, Role::Software, software("DEBIAN", vec![d]));
+        ev.observe(target, ctx, loc, Role::Software, software(SoftwareProduct::Debian, vec![d]));
     }
 }
 

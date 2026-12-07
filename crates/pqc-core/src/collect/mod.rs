@@ -1,14 +1,15 @@
 //! Collectors. Each reads only what the plan authorizes and records an
 //! explicit coverage result for everything it could not observe.
 
-mod local;
+pub mod local;
 pub(crate) mod ssh;
 mod tls;
 pub(crate) mod webconf;
 
-use crate::evidence::{Check, Evidence, Reason, context};
+use crate::evidence::{Check, Evidence, ObservationSource, Reason, context};
 use crate::policy::Policy;
 use crate::scope::{Inventory, LIMITS, Plan, Transport};
+use local::LocalMeta;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -92,7 +93,14 @@ impl Pacer {
 /// Run every collector the plan enables. `progress` receives human-readable
 /// status lines for stderr.
 pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnMut(&str)) -> Evidence {
+    run_with_meta(inv, plan, policy, progress).0
+}
+
+/// `run`, plus where each observation came from and which ports the local
+/// configurations govern.
+pub fn run_with_meta(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnMut(&str)) -> (Evidence, LocalMeta) {
     let mut ev = Evidence::default();
+    let mut meta = LocalMeta::default();
     // ponytail: all probes run sequentially behind one global pacer, which
     // trivially satisfies the per-host and per-IP limits; run distinct IPs
     // concurrently (up to 8) if inventories grow large.
@@ -101,7 +109,7 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
     for t in inv.targets.iter().filter(|t| plan.targets.contains(&t.id)) {
         if let Some(spec) = &t.local {
             progress("Reading SSH keys, SSH configuration and certificates on this machine");
-            local::collect(&t.id, spec, policy, &mut ev);
+            meta.extend(local::collect(&t.id, spec, policy, &mut ev));
         }
         let Some(ep) = t.endpoint.as_ref().filter(|_| plan.active) else { continue };
         let sni = ep.sni.as_deref().unwrap_or(&ep.host);
@@ -132,13 +140,15 @@ pub fn run(inv: &Inventory, plan: &Plan, policy: &Policy, progress: &mut dyn FnM
             };
             progress(&format!("Probing {what} on {}", if ep.host == ip.to_string() { addr.to_string() } else { format!("{} ({addr})", ep.host) }));
             let pacer = if crate::discover::is_own_listener(t) { &mut own } else { &mut pacer };
+            let first = ev.observations.len();
             match ep.transport {
                 Transport::Ssh => ssh::probe(&t.id, addr, policy, pacer, &mut ev),
                 Transport::Tls => tls::probe(&t.id, addr, sni, policy, pacer, &mut ev),
             }
+            meta.record_public(ObservationSource::ListenerProbe, &ev.observations[first..]);
         }
     }
-    ev
+    (ev, meta)
 }
 
 #[cfg(test)]

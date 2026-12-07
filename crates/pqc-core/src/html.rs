@@ -462,6 +462,9 @@ fn write_target_row(o: &mut String, t: &Target) {
         if let Some(st) = &loc.sshd_t {
             parts.push(format!("sshd -T: {}", st.display()));
         }
+        if loc.sshd_t_inline.is_some() {
+            parts.push("sshd -T".into());
+        }
     }
     write_escaped(o, &parts.join(" · "));
     o.push_str("</td></tr>\n");
