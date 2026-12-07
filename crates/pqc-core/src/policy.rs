@@ -141,7 +141,8 @@ pub fn validate_locator(loc: &str) -> bool {
     !loc.is_empty() && loc.len() <= 1024 && !loc.chars().any(|c| c.is_control() || bidi(c))
 }
 
-fn refine(class: &str, bits: Option<u32>) -> &str {
+/// The rule for a key of a class, which for RSA depends on its size.
+pub(crate) fn refine(class: &str, bits: Option<u32>) -> &str {
     if class != "AUTH_RSA" {
         return class;
     }

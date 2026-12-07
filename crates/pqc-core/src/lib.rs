@@ -9,6 +9,7 @@ pub mod collect;
 pub mod discover;
 pub mod evidence;
 pub mod fleet;
+pub mod fleet_joins;
 pub mod html;
 pub mod packet;
 pub mod policy;
