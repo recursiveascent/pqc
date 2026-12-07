@@ -157,6 +157,10 @@ pub fn fleet_packet(
     if !valid_host_id(host_id) {
         return Err(PacketError::InvalidIdentifier);
     }
+    // Otherwise the packet would change one host and verify another.
+    if target.id != host_id && !target.id.starts_with(&format!("{host_id}--")) {
+        return Err(PacketError::EvidenceMismatch);
+    }
     let evidence = cited(finding, snapshot, target, policy)?;
     // Evidence from one vantage never resolves a finding from the other.
     let (profile_id, key) = (profile.as_str(), finding.key.as_str());
@@ -194,7 +198,10 @@ fn cited<'a>(
     if finding.target != target.id || !valid_id(&target.id) {
         return Err(PacketError::EvidenceMismatch);
     }
-    if !valid_hash(&finding.key) || !finding.evidence.iter().all(|id| valid_hash(id)) {
+    if !policy.rules.contains_key(&finding.rule)
+        || !valid_hash(&finding.key)
+        || !finding.evidence.iter().all(|id| valid_hash(id))
+    {
         return Err(PacketError::InvalidIdentifier);
     }
     let evidence: Vec<_> = finding

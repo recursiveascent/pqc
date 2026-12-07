@@ -178,6 +178,34 @@ impl Kind {
         }
     }
 
+    /// Whether the issue is about particular keys or certificates, so that
+    /// listing hosts together could tell which of them share one.
+    pub fn is_key_bearing(&self) -> bool {
+        match self {
+            Kind::SshHostKeys(_)
+            | Kind::AuthorizedKeys(_)
+            | Kind::OwnKeys
+            | Kind::HostKeyFiles
+            | Kind::KnownHosts(_)
+            | Kind::TrustStore(_)
+            | Kind::Certificates
+            | Kind::TlsCert(_)
+            | Kind::UserCa(_)
+            | Kind::AgeKeys(_)
+            | Kind::GitSigning(_)
+            | Kind::OpenPgp(_) => true,
+            Kind::SshKex(_)
+            | Kind::SshUserKeyTypes(_)
+            | Kind::SshClient
+            | Kind::TlsKex(_)
+            | Kind::WebConfig(_)
+            | Kind::WireGuard(_)
+            | Kind::OpenVpn(_)
+            | Kind::StrongSwan(_)
+            | Kind::Tailscale => false,
+        }
+    }
+
     /// Name of the variant, and the server label or file it holds. Fleet issue
     /// IDs are built from these, so renaming a tag changes them.
     pub(crate) fn parts(&self) -> (&'static str, &str) {
@@ -371,7 +399,7 @@ pub fn severity_word(s: Option<Tier>) -> &'static str {
     }
 }
 
-fn rank(s: Option<Tier>) -> u8 {
+pub(crate) fn rank(s: Option<Tier>) -> u8 {
     match s {
         Some(Tier::P0) => 0,
         Some(Tier::P1) => 1,
@@ -552,7 +580,7 @@ fn tls_group_list(profile: Profile) -> &'static str {
 }
 
 /// OpenSSH-style `SHA256:` fingerprint from a hex digest of the key blob.
-fn ssh_fingerprint(hex: &str) -> String {
+pub(crate) fn ssh_fingerprint(hex: &str) -> String {
     use base64::Engine;
     let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
     format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes))
@@ -1556,7 +1584,7 @@ pub fn batch_auto_prompt(
     Some(issues_prompt(&auto, profile, snapshot_id, targets_label))
 }
 
-fn write_prompt_issue(o: &mut String, idx: Option<usize>, item: &Issue) {
+pub(crate) fn write_prompt_issue(o: &mut String, idx: Option<usize>, item: &Issue) {
     use std::fmt::Write as _;
     let mut sev = severity_word(item.severity).to_uppercase();
     if item.conditional {
@@ -1600,6 +1628,22 @@ fn write_prompt_issue(o: &mut String, idx: Option<usize>, item: &Issue) {
     }
 }
 
+pub(crate) const AUTO_HEADING: &str =
+    "## Automatic fixes (apply directly — local upgrades/config changes, no key distribution or migration)";
+pub(crate) const OPERATOR_HEADING: &str =
+    "## Requires operator action (confirm with the operator before rotating keys, updating authorized_keys, or re-encrypting files)";
+
+/// The rules that apply whatever the issues; `operator` if any needs the operator.
+pub(crate) fn write_safety_rules(o: &mut String, operator: bool) {
+    use std::fmt::Write as _;
+    let _ = writeln!(o, "- Validate configuration syntax (`sshd -t`, `nginx -t`, `apachectl configtest`, etc.) before reloading services, and keep an active admin session open when modifying SSH.");
+    if operator {
+        let _ = writeln!(o, "- Confirm with the operator before generating or rotating keys, editing `authorized_keys`, or re-encrypting files.");
+    }
+    let _ = writeln!(o, "- Add and verify replacement keys or certificates before removing ALL weak entries (leaving any weak key keeps the trust set critical).");
+    let _ = writeln!(o, "- Do not delete OS root CAs or wipe `known_hosts`.");
+}
+
 /// Format a deterministic remediation prompt for one or more selected issues.
 pub fn issues_prompt(
     issues: &[&Issue],
@@ -1624,13 +1668,13 @@ pub fn issues_prompt(
             "Remediate these {} post-quantum cryptography issues{scope} reported by `pqc` (profile: {prof}{snap}) in priority order.",
             issues.len()
         );
-        let _ = writeln!(o, "\n## Automatic fixes (apply directly — local upgrades/config changes, no key distribution or migration)");
+        let _ = writeln!(o, "\n{AUTO_HEADING}");
         let mut n = 0;
         for item in &auto {
             n += 1;
             write_prompt_issue(&mut o, Some(n), item);
         }
-        let _ = writeln!(o, "\n## Requires operator action (confirm with the operator before rotating keys, updating authorized_keys, or re-encrypting files)");
+        let _ = writeln!(o, "\n{OPERATOR_HEADING}");
         for item in &op {
             n += 1;
             write_prompt_issue(&mut o, Some(n), item);
@@ -1656,12 +1700,7 @@ pub fn issues_prompt(
     }
 
     let _ = writeln!(o, "\nSafety rules:");
-    let _ = writeln!(o, "- Validate configuration syntax (`sshd -t`, `nginx -t`, `apachectl configtest`, etc.) before reloading services, and keep an active admin session open when modifying SSH.");
-    if !op.is_empty() {
-        let _ = writeln!(o, "- Confirm with the operator before generating or rotating keys, editing `authorized_keys`, or re-encrypting files.");
-    }
-    let _ = writeln!(o, "- Add and verify replacement keys or certificates before removing ALL weak entries (leaving any weak key keeps the trust set critical).");
-    let _ = writeln!(o, "- Do not delete OS root CAs or wipe `known_hosts`.");
+    write_safety_rules(&mut o, !op.is_empty());
     let _ = writeln!(o, "\nVerification:");
     let _ = writeln!(o, "- Re-run `sudo pqc --profile {prof}` (or `pqc --profile {prof}` if non-root).");
     if let Some(id) = snapshot_id {

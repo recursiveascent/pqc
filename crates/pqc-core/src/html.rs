@@ -1,14 +1,21 @@
-//! Self-contained HTML report: a numbered worklist for the operator.
+//! Self-contained HTML reports, on one machine or a fleet: a worklist for the
+//! operator.
 //!
-//! Pure function of snapshot, assessment, grouped operator report, gate, and
-//! display metadata: no clock, I/O, or external assets. All dynamic strings
-//! are HTML-escaped.
+//! Pure functions of their arguments: no clock, I/O, or external assets. All
+//! dynamic strings are HTML-escaped.
 
+use crate::discover::{is_legacy_local, is_own_listener};
 use crate::evidence::{Role, Snapshot};
+use crate::fleet::{
+    FleetIssue, FleetReport, HostIssue, HostStatus, HostStatusRow, KeyAcceptor, KnownHostLink, KnownHostStatus, PIN_ACTIVE,
+    PIN_RETIRED, SHARED_KEY, SharedKeyJoin, age_text, join_issue_id, render_fleet_prompt,
+};
 use crate::policy::{Assessment, Finding, Gate, GateStatus};
-use crate::report::{Domain, Issue, Report, Section, alg_name, issue_prompt, issues_prompt, plural, severity_word, step_segments};
+use crate::report::{
+    Domain, Issue, Report, Section, alg_name, issue_prompt, issues_prompt, plural, severity_word, ssh_fingerprint, step_segments,
+};
 use crate::scope::{Mode, Target, Transport};
-use crate::{Tier, Verdict};
+use crate::{H, Tier, Verdict};
 use std::fmt::Write as _;
 
 /// Delta compared with the previous snapshot of the same target set.
@@ -38,6 +45,8 @@ type Numbered<'a> = (usize, &'a Issue);
 const FOUND_VISIBLE: usize = 6;
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const PROFILES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#policy-profiles-and-core-rules");
+const AUTO_NOTE: &str = "Config changes and upgrades. No keys to distribute.";
+const OPERATOR_NOTE: &str = "Key, certificate or data changes to coordinate.";
 const GIT_SHA: Option<&str> = option_env!("PQC_GIT_SHA");
 
 /// Render a standalone HTML5 report for an operator assessment.
@@ -50,13 +59,7 @@ pub fn render_html(
 ) -> String {
     let mut o = String::with_capacity(64 * 1024);
 
-    let targets: Vec<String> = if !opts.targets_label.is_empty() {
-        opts.targets_label.to_vec()
-    } else if !snapshot.targets.is_empty() {
-        snapshot.targets.iter().map(|t| t.id.clone()).collect()
-    } else {
-        vec!["this machine".to_string()]
-    };
+    let targets = target_names(snapshot, opts.targets_label);
     let show_targets = opts.targets_label.len() > 1;
 
     let (accepted, current): (Vec<Numbered>, Vec<Numbered>) =
@@ -70,25 +73,11 @@ pub fn render_html(
 
     let (not_root, notes): (Vec<&String>, Vec<&String>) = opts.notes.iter().partition(|n| n.starts_with("Not running as root"));
 
-    // Document head
-    o.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    o.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>pqc report: ");
-    write_escaped(&mut o, &targets.join(", "));
-    o.push_str("</title>\n<style>\n");
-    o.push_str(STYLESHEET);
-    o.push_str("</style>\n</head>\n<body>\n");
-    o.push_str(SYMBOLS);
+    open_page(&mut o, &format!("pqc report: {}", targets.join(", ")));
     o.push_str("<div class=\"page\">\n<header>\n");
 
     // Verdict
-    let (class, word) = match gate.status {
-        GateStatus::Pass => ("pass", "PASS"),
-        GateStatus::Fail => ("fail", "FAIL"),
-        GateStatus::Partial => ("partial", "INCOMPLETE"),
-    };
-    let _ = write!(o, "<h1><span class=\"v-{class}\">{word}</span> ");
-    write_escaped(&mut o, &headline(report, gate, fix, &targets));
-    o.push_str("</h1>\n");
+    write_verdict(&mut o, gate.status, &headline(report, gate, fix, &targets));
 
     // Counts
     if !report.issues.is_empty() {
@@ -167,8 +156,8 @@ pub fn render_html(
         write_issue(o, n, item, prompt.as_deref(), with_prompt && fix == 1, show_targets);
     };
     for (slug, heading, note, items) in [
-        ("auto", "Automatic fixes", "Config changes and upgrades. No keys to distribute.", &auto),
-        ("operator", "Operator action", "Key, certificate or data changes to coordinate.", &operator),
+        ("auto", "Automatic fixes", AUTO_NOTE, &auto),
+        ("operator", "Operator action", OPERATOR_NOTE, &operator),
     ] {
         if items.is_empty() {
             continue;
@@ -230,16 +219,50 @@ pub fn render_html(
     write_appendix(&mut o, snapshot, assessment);
     o.push_str("</main>\n");
 
-    // Footer
+    close_page(&mut o, "");
+    o
+}
+
+/// What to call the machines in a report. The caller may not know the name of
+/// the one that was scanned.
+fn target_names(snapshot: &Snapshot, labels: &[String]) -> Vec<String> {
+    const UNNAMED: &str = "this machine";
+    let local = snapshot.targets.iter().find(|t| t.local.is_some() && !is_legacy_local(&t.id)).map(|t| t.id.as_str());
+    let mut names: Vec<String> = if labels.is_empty() {
+        // A named machine's listeners are part of it.
+        let shown = snapshot.targets.iter().filter(|t| local.is_none() || !is_own_listener(t));
+        shown.map(|t| t.id.clone()).collect()
+    } else {
+        labels.iter().map(|l| if l == UNNAMED { local.unwrap_or(l).to_string() } else { l.clone() }).collect()
+    };
+    if names.is_empty() {
+        names.push(UNNAMED.into());
+    }
+    names
+}
+
+/// Start a document, up to the top of its body.
+fn open_page(o: &mut String, title: &str) {
+    o.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    o.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    write_escaped(o, title);
+    o.push_str("</title>\n<style>\n");
+    o.push_str(STYLESHEET);
+    o.push_str("</style>\n</head>\n<body>\n");
+    o.push_str(SYMBOLS);
+}
+
+/// The footer, and the end of the page and document.
+fn close_page(o: &mut String, script: &str) {
     let _ = write!(o, "<footer class=\"no-print\"><span>Made by <a href=\"{REPO_URL}\">pqc</a>");
     if let Some(sha) = GIT_SHA.filter(|s| !s.is_empty()) {
         let short = sha.get(..7).unwrap_or(sha);
         o.push_str(" · <a href=\"");
-        write_escaped(&mut o, REPO_URL);
+        write_escaped(o, REPO_URL);
         o.push_str("/commit/");
-        write_escaped(&mut o, sha);
+        write_escaped(o, sha);
         o.push_str("\"><code>");
-        write_escaped(&mut o, short);
+        write_escaped(o, short);
         o.push_str("</code></a>");
     }
     o.push_str("</span>");
@@ -247,8 +270,19 @@ pub fn render_html(
     o.push_str("<button type=\"button\" class=\"link js-only\" id=\"print\">Print</button></footer>\n");
     o.push_str("<div class=\"vh\" role=\"status\" aria-live=\"polite\" id=\"copy-status\"></div>\n</div>\n<script>\n");
     o.push_str(SCRIPT);
+    o.push_str(script);
     o.push_str("</script>\n</body>\n</html>\n");
-    o
+}
+
+fn write_verdict(o: &mut String, status: GateStatus, headline: &str) {
+    let (class, word) = match status {
+        GateStatus::Pass => ("pass", "PASS"),
+        GateStatus::Fail => ("fail", "FAIL"),
+        GateStatus::Partial => ("partial", "INCOMPLETE"),
+    };
+    let _ = write!(o, "<h1><span class=\"v-{class}\">{word}</span> ");
+    write_escaped(o, headline);
+    o.push_str("</h1>\n");
 }
 
 /// The sentence after the verdict word. Only a passing gate may say that
@@ -272,6 +306,344 @@ fn headline(report: &Report, gate: &Gate, fix: usize, targets: &[String]) -> Str
         (GateStatus::Pass, 0) => format!("Nothing to fix on {on}"),
         (GateStatus::Pass, _) => format!("{} on {on}", plural(fix, "optional fix", "optional fixes")),
     }
+}
+
+// ---- fleet ----
+
+/// Render a standalone HTML5 report on a fleet. Of `opts`, only the notes and,
+/// if set, the time apply.
+pub fn render_fleet_html(report: &FleetReport, opts: &HtmlOptions<'_>) -> String {
+    let mut o = String::with_capacity(64 * 1024);
+    let gate = &report.gate;
+    let (accepted, current): (Vec<&FleetIssue>, Vec<&FleetIssue>) = report.issues.iter().partition(|i| i.accepted());
+    let in_section = |s: Section| -> Vec<&FleetIssue> { current.iter().copied().filter(|i| i.section() == s).collect() };
+    let auto = in_section(Section::Automatic);
+    let operator = in_section(Section::OperatorAction);
+    let check = in_section(Section::CheckManually);
+    let waiting = in_section(Section::WaitingOnOthers);
+
+    let hosts = plural(gate.total_hosts, "host", "hosts");
+    open_page(&mut o, &format!("pqc fleet report: {hosts}"));
+    o.push_str("<div class=\"page\">\n<header>\n");
+    write_verdict(&mut o, gate.status, &fleet_headline(report, auto.len() + operator.len()));
+
+    let counts = [
+        ("sec-auto", auto.len(), "automatic"),
+        ("sec-operator", operator.len(), "operator action"),
+        ("sec-check", check.len(), "to check"),
+        ("sec-waiting", waiting.len(), "waiting on others"),
+        ("sec-accepted", accepted.len(), "accepted"),
+    ];
+    if !report.issues.is_empty() {
+        let links: Vec<String> =
+            counts.iter().filter(|c| c.1 > 0).map(|(id, n, label)| format!("<a href=\"#{id}\">{n} {label}</a>")).collect();
+        let _ = writeln!(
+            o,
+            "<div class=\"bar\"><p class=\"all-hosts\">{}</p><button type=\"button\" class=\"link js-only\" id=\"expand-toggle\">Expand all</button></div>",
+            links.join(" · ")
+        );
+    }
+    let at = if opts.captured_at > 0 { opts.captured_at } else { report.as_of };
+    let _ = write!(o, "<p class=\"meta\">{} · <a href=\"{PROFILES_URL}\">{}</a>", format_utc(at), report.profile.as_str());
+    if report.strict {
+        o.push_str(" · strict");
+    }
+    let _ = write!(o, " · {hosts}");
+    let totals = [
+        (gate.failing_hosts, "failing"),
+        (gate.stale_hosts, "stale"),
+        (gate.incomplete_hosts, "incomplete"),
+    ];
+    for (n, what) in totals.iter().filter(|(n, _)| *n > 0) {
+        let _ = write!(o, ", {n} {what}");
+    }
+    if report.redacted {
+        o.push_str(" · key relationships between hosts left out");
+    }
+    o.push_str("</p>\n</header>\n<main>\n");
+
+    write_host_matrix(&mut o, &report.hosts);
+    for (slug, heading, note, items) in
+        [("auto", "Automatic fixes", AUTO_NOTE, &auto), ("operator", "Operator action", OPERATOR_NOTE, &operator)]
+    {
+        if items.is_empty() {
+            continue;
+        }
+        let _ = write!(o, "<section class=\"group\" id=\"sec-{slug}\">\n<div class=\"head\">");
+        write_heading(&mut o, heading, items.len(), note);
+        let ids: Vec<H> = items.iter().map(|i| i.id.clone()).collect();
+        let prompt = render_fleet_prompt(report, &ids, None, false).unwrap_or_default();
+        let _ = write!(o, "<button type=\"button\" class=\"btn copy all-hosts\" data-from=\"prompt-{slug}\">Copy agent prompt</button></div>\n<pre id=\"prompt-{slug}\" class=\"no-print\" hidden>");
+        write_escaped(&mut o, &prompt);
+        o.push_str("</pre>\n");
+        for i in items {
+            write_fleet_issue(&mut o, report, i, true);
+        }
+        o.push_str("</section>\n");
+    }
+    if !check.is_empty() {
+        o.push_str("<section class=\"group quiet\" id=\"sec-check\">\n<div class=\"head\">");
+        write_heading(&mut o, "Check manually", check.len(), "May not be in use.");
+        o.push_str("</div>\n");
+        for i in &check {
+            write_fleet_issue(&mut o, report, i, false);
+        }
+        o.push_str("</section>\n");
+    }
+    for (id, heading, note, items, open) in [
+        ("sec-waiting", "Waiting on others", "Nothing to change yet.", &waiting, report.strict),
+        ("sec-accepted", "Accepted risks", "", &accepted, false),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        open_fold(&mut o, id, heading, Some(items.len()), note, open);
+        for i in items {
+            write_fleet_issue(&mut o, report, i, false);
+        }
+        o.push_str("</details>\n");
+    }
+    write_shared_keys(&mut o, report);
+    write_known_hosts(&mut o, report);
+    if !opts.notes.is_empty() {
+        open_fold(&mut o, "sec-notes", "Notes", None, "", false);
+        o.push_str("<ul class=\"plain\">\n");
+        for note in opts.notes {
+            o.push_str("<li>");
+            write_rich_text(&mut o, note);
+            o.push_str("</li>\n");
+        }
+        o.push_str("</ul>\n</details>\n");
+    }
+    o.push_str("</main>\n");
+    close_page(&mut o, FILTER_SCRIPT);
+    o
+}
+
+fn fleet_headline(report: &FleetReport, fix: usize) -> String {
+    let total = report.gate.total_hosts;
+    let hosts = plural(total, "host", "hosts");
+    let unsure = report.hosts.iter().filter(|h| !matches!(h.status, HostStatus::Pass | HostStatus::Fail)).count();
+    let to_fix = plural(fix, "issue to fix", "issues to fix");
+    let need = if unsure == 1 { "needs" } else { "need" };
+    match (report.gate.status, fix) {
+        _ if total == 0 => "No hosts in the fleet".into(),
+        (GateStatus::Partial, 0) => format!("{unsure} of {hosts} {need} a complete, recent scan"),
+        (GateStatus::Partial, _) => format!("{to_fix}; {unsure} of {hosts} {need} a complete, recent scan"),
+        (GateStatus::Fail, 0) => format!("Open findings on {} of {hosts}", report.gate.failing_hosts),
+        (GateStatus::Fail, _) => format!("{to_fix}; {} of {hosts} failing", report.gate.failing_hosts),
+        (GateStatus::Pass, 0) => format!("Nothing to fix on {hosts}"),
+        (GateStatus::Pass, _) => format!("{} on {hosts}", plural(fix, "optional fix", "optional fixes")),
+    }
+}
+
+/// A `data-hosts` attribute, by which the page can be filtered.
+fn data_hosts<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
+    let mut value = String::new();
+    write_escaped(&mut value, &ids.into_iter().map(String::as_str).collect::<Vec<_>>().join(" "));
+    format!(" data-hosts=\"{value}\"")
+}
+
+fn write_host_matrix(o: &mut String, hosts: &[HostStatusRow]) {
+    if hosts.is_empty() {
+        return;
+    }
+    o.push_str("<section class=\"hosts\" id=\"sec-hosts\">\n");
+    if hosts.len() > 1 {
+        o.push_str("<div class=\"pills js-only no-print\" role=\"group\" aria-label=\"Show one host\">");
+        o.push_str("<button type=\"button\" class=\"pill\" data-filter=\"\" aria-pressed=\"true\">All hosts</button>");
+        for h in hosts {
+            o.push_str("<button type=\"button\" class=\"pill\" data-filter=\"");
+            write_escaped(o, &h.host_id);
+            o.push_str("\" aria-pressed=\"false\">");
+            write_escaped(o, &h.host_id);
+            o.push_str("</button>");
+        }
+        o.push_str("</div>\n");
+    }
+    o.push_str("<div class=\"table-wrap\"><table>\n<thead><tr><th>Host</th><th>Status</th><th>To fix</th><th>System</th><th>Seen from</th><th>Run as</th><th>Scanned</th><th>Problems</th></tr></thead>\n<tbody>\n");
+    for h in hosts {
+        let class = match h.status {
+            HostStatus::Pass => "pass",
+            HostStatus::Fail => "fail",
+            HostStatus::Partial | HostStatus::Stale | HostStatus::Unreachable => "partial",
+        };
+        let _ = write!(o, "<tr{}><td>", data_hosts([&h.host_id]));
+        write_escaped(o, &h.host_id);
+        let _ = write!(o, "</td><td><strong class=\"v-{class}\">{}</strong></td><td>{}</td><td>", h.status.as_str(), h.actionable_count);
+        write_escaped(o, &system(h));
+        o.push_str("</td><td>");
+        write_escaped(o, &h.vantage_label);
+        let privilege = match h.is_root {
+            Some(true) => "root",
+            Some(false) => "non-root",
+            None => "–",
+        };
+        let stale = if h.status == HostStatus::Stale { " — stale" } else { "" };
+        let age = match h.age_secs {
+            None => "never".into(),
+            Some(s) if s < 60 => "just now".into(),
+            Some(s) => format!("{} ago{stale}", age_text(s)),
+        };
+        let _ = write!(o, "</td><td>{privilege}</td><td>{age}</td><td class=\"loc\">");
+        write_problems(o, h);
+        o.push_str("</td></tr>\n");
+    }
+    o.push_str("</tbody>\n</table></div>\n</section>\n");
+}
+
+/// A host's OS and architecture.
+fn system(h: &HostStatusRow) -> String {
+    let name = |v: Result<serde_json::Value, _>| v.ok().and_then(|v| v.as_str().map(str::to_string));
+    let (os, arch) = (name(serde_json::to_value(h.os)), name(serde_json::to_value(h.arch)));
+    match (os, arch) {
+        (Some(os), Some(arch)) => format!("{os}/{arch}"),
+        _ => "–".into(),
+    }
+}
+
+fn write_problems(o: &mut String, h: &HostStatusRow) {
+    if let Some(e) = &h.last_error {
+        o.push_str("Last attempt failed: ");
+        write_escaped(o, e);
+    }
+    let list = |o: &mut String| {
+        o.push_str("<ul class=\"plain\">");
+        for g in &h.gaps {
+            o.push_str("<li>");
+            write_escaped(o, g);
+            o.push_str("</li>");
+        }
+        o.push_str("</ul>");
+    };
+    match h.gaps.len() {
+        0 => {}
+        1 => list(o),
+        n => {
+            let _ = write!(o, "<details class=\"more\"><summary>{n} gaps</summary>");
+            list(o);
+            o.push_str("</details>");
+        }
+    }
+}
+
+/// An issue's display ID as part of an HTML ID.
+fn short_id(i: &FleetIssue) -> &str {
+    i.display_id.trim_start_matches('#')
+}
+
+fn write_fleet_issue(o: &mut String, report: &FleetReport, i: &FleetIssue, with_prompt: bool) {
+    let mut chips = String::from("<span class=\"chips\">");
+    for h in &i.hosts {
+        chips.push_str("<span class=\"chip\">");
+        write_escaped(&mut chips, &h.host_id);
+        if h.accepted && !i.accepted() {
+            chips.push_str(" (accepted)");
+        }
+        chips.push_str("</span>");
+    }
+    chips.push_str("</span>");
+    let attrs = data_hosts(i.hosts.iter().map(|h| &h.host_id));
+    open_issue(o, short_id(i), &attrs, &i.display_id, &i.title, i.lead(), &chips);
+
+    let first = &i.hosts[0].issue;
+    let same_steps = i.hosts.iter().all(|h| (&h.issue.fix, &h.issue.caution) == (&first.fix, &first.caution));
+    if same_steps {
+        write_steps(o, first);
+    }
+    match i.hosts.as_slice() {
+        [one] => write_details(o, &one.issue),
+        hosts => {
+            o.push_str("<h4>Hosts</h4>\n");
+            hosts.iter().for_each(|h| write_host_details(o, h, !same_steps));
+        }
+    }
+    if with_prompt && let Ok(prompt) = render_fleet_prompt(report, std::slice::from_ref(&i.id), None, false) {
+        let class = if i.hosts.len() > 1 { " all-hosts" } else { "" };
+        write_prompt(o, short_id(i), class, &prompt);
+    }
+    o.push_str("</div>\n</details>\n");
+}
+
+fn write_host_details(o: &mut String, h: &HostIssue, steps: bool) {
+    let _ = write!(o, "<details class=\"host\"{}><summary>", data_hosts([&h.host_id]));
+    write_escaped(o, &h.host_id);
+    o.push_str("</summary>\n");
+    if steps {
+        write_steps(o, &h.issue);
+    }
+    write_details(o, &h.issue);
+    o.push_str("</details>\n");
+}
+
+/// A link to a join's issue, if it has one.
+fn write_issue_link(o: &mut String, report: &FleetReport, id: &H) {
+    if let Some(i) = report.issues.iter().find(|i| i.id == *id) {
+        let _ = write!(o, "<a href=\"#issue-{}\">{}</a>", short_id(i), i.display_id);
+    }
+}
+
+fn open_table(o: &mut String, headings: &[&str]) {
+    o.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
+    for h in headings {
+        let _ = write!(o, "<th>{h}</th>");
+    }
+    o.push_str("</tr></thead>\n<tbody>\n");
+}
+
+fn write_shared_keys(o: &mut String, report: &FleetReport) {
+    if report.shared_keys.is_empty() {
+        return;
+    }
+    open_fold(o, "sec-shared-keys", "Shared keys", Some(report.shared_keys.len()), "Weak keys on more than one host.", false);
+    open_table(o, &["Issue", "Key", "Private key on", "Public key on", "Accepted for login by", "Trusted as a CA by"]);
+    for j in &report.shared_keys {
+        let SharedKeyJoin { fingerprint, algorithm, confirmed_holders, public_references, .. } = j;
+        let ids = |list: &[KeyAcceptor]| list.iter().map(|a| a.host_id.clone()).collect::<Vec<_>>();
+        let columns = [confirmed_holders.clone(), public_references.clone(), ids(&j.user_auth_acceptors), ids(&j.user_ca_acceptors)];
+        let mut hosts: Vec<&String> = columns.iter().flatten().collect();
+        hosts.sort();
+        hosts.dedup();
+        let _ = write!(o, "<tr{}><td>", data_hosts(hosts));
+        write_issue_link(o, report, &join_issue_id(SHARED_KEY, fingerprint));
+        o.push_str("</td><td class=\"loc\">");
+        write_escaped(o, &format!("{} {}", alg_name(algorithm), ssh_fingerprint(fingerprint)));
+        for c in &columns {
+            o.push_str("</td><td>");
+            write_escaped(o, &c.join(", "));
+        }
+        o.push_str("</td></tr>\n");
+    }
+    o.push_str("</tbody>\n</table></div>\n</details>\n");
+}
+
+fn write_known_hosts(o: &mut String, report: &FleetReport) {
+    if report.known_hosts_links.is_empty() {
+        return;
+    }
+    let note = "Weak keys of fleet hosts that other fleet hosts trust.";
+    open_fold(o, "sec-known-hosts", "Known hosts", Some(report.known_hosts_links.len()), note, false);
+    open_table(o, &["Issue", "Client", "Server", "Server's key", "Advice"]);
+    for l in &report.known_hosts_links {
+        let KnownHostLink { fingerprint, client_host, server_host, .. } = l;
+        let (tag, status) = match l.status {
+            KnownHostStatus::ActiveConfirmed => (PIN_ACTIVE, "in use"),
+            KnownHostStatus::ActiveReportedOnly => (PIN_ACTIVE, "not verified"),
+            KnownHostStatus::RetiredReadyToRemove | KnownHostStatus::RetiredNeedsReplacementPin => (PIN_RETIRED, "retired"),
+        };
+        let _ = write!(o, "<tr{}><td>", data_hosts([client_host, server_host]));
+        if l.verified {
+            write_issue_link(o, report, &join_issue_id(tag, fingerprint));
+        }
+        o.push_str("</td><td>");
+        write_escaped(o, client_host);
+        o.push_str("</td><td>");
+        write_escaped(o, server_host);
+        let _ = write!(o, "</td><td>{status}</td><td class=\"loc\">");
+        write_rich_text(o, &l.advice);
+        o.push_str("</td></tr>\n");
+    }
+    o.push_str("</tbody>\n</table></div>\n</details>\n");
 }
 
 fn write_heading(o: &mut String, heading: &str, count: usize, note: &str) {
@@ -317,26 +689,41 @@ fn severity_meta(s: Option<Tier>) -> (&'static str, &'static str) {
 }
 
 fn write_issue(o: &mut String, n: usize, item: &Issue, prompt: Option<&str>, open: bool, show_targets: bool) {
+    let mut under = String::new();
+    if show_targets {
+        under.push_str("<span class=\"targets\">");
+        write_escaped(&mut under, &item.targets.join(", "));
+        under.push_str("</span>");
+    }
+    let attrs = if open { " open" } else { "" };
+    open_issue(o, &n.to_string(), attrs, &format!("#{n}"), &item.title, item, &under);
+    write_steps(o, item);
+    write_details(o, item);
+    if let Some(p) = prompt {
+        write_prompt(o, &n.to_string(), "", p);
+    }
+    o.push_str("</div>\n</details>\n");
+}
+
+/// Start an issue's row and body; the caller closes the `<div>` and
+/// `<details>`. `id` and `attrs` must need no escaping, and `under` is HTML.
+fn open_issue(o: &mut String, id: &str, attrs: &str, number: &str, title: &str, item: &Issue, under: &str) {
     let (slug, domain) = domain_meta(item.domain);
     let (sev_class, sev) = severity_meta(item.severity);
     let (cond_class, cond) = if item.conditional { (" sev-cond", " if in use") } else { ("", "") };
     let _ = write!(
         o,
-        "<details class=\"issue\" id=\"issue-{n}\"{}>\n<summary>\
+        "<details class=\"issue\" id=\"issue-{id}\"{attrs}>\n<summary>\
          <svg class=\"icon icon-{slug}\" aria-hidden=\"true\"><use href=\"#i-{slug}\"/></svg>\
-         <h3 class=\"title\"><span class=\"num\">#{n}</span> <span class=\"vh\">{domain}: </span>",
-        if open { " open" } else { "" }
+         <h3 class=\"title\"><span class=\"num\">{number}</span> <span class=\"vh\">{domain}: </span>"
     );
-    write_escaped(o, &item.title);
+    write_escaped(o, title);
     o.push_str("</h3><span class=\"issue-action\">");
     write_rich_text(o, &item.summary);
-    if show_targets {
-        o.push_str("<span class=\"targets\">");
-        write_escaped(o, &item.targets.join(", "));
-        o.push_str("</span>");
-    }
-    let _ = writeln!(o, "</span><span class=\"sev{sev_class}{cond_class}\">{sev}{cond}</span>{CHEVRON}</summary>\n<div class=\"body\">");
+    let _ = writeln!(o, "{under}</span><span class=\"sev{sev_class}{cond_class}\">{sev}{cond}</span>{CHEVRON}</summary>\n<div class=\"body\">");
+}
 
+fn write_steps(o: &mut String, item: &Issue) {
     if let Some(c) = &item.caution {
         o.push_str("<p class=\"caution\"><strong>Before you start:</strong> ");
         write_rich_text(o, c);
@@ -351,6 +738,9 @@ fn write_issue(o: &mut String, n: usize, item: &Issue, prompt: Option<&str>, ope
         }
         o.push_str("</ol>\n");
     }
+}
+
+fn write_details(o: &mut String, item: &Issue) {
     if !item.details.is_empty() {
         o.push_str("<h4>Found</h4>\n");
         let (shown, rest) = item.details.split_at(item.details.len().min(FOUND_VISIBLE));
@@ -361,16 +751,17 @@ fn write_issue(o: &mut String, n: usize, item: &Issue, prompt: Option<&str>, ope
             o.push_str("</details>\n");
         }
     }
-    if let Some(p) = prompt {
-        let _ = write!(
-            o,
-            "<div class=\"prompt no-print\"><button type=\"button\" class=\"btn copy\" data-from=\"prompt-{n}\">Copy agent prompt</button>\
-             <details><summary>Show agent prompt</summary><pre id=\"prompt-{n}\">"
-        );
-        write_escaped(o, p);
-        o.push_str("</pre></details></div>\n");
-    }
-    o.push_str("</div>\n</details>\n");
+}
+
+/// An issue's prompt; `class` is added to its container's.
+fn write_prompt(o: &mut String, id: &str, class: &str, prompt: &str) {
+    let _ = write!(
+        o,
+        "<div class=\"prompt no-print{class}\"><button type=\"button\" class=\"btn copy\" data-from=\"prompt-{id}\">Copy agent prompt</button>\
+         <details><summary>Show agent prompt</summary><pre id=\"prompt-{id}\">"
+    );
+    write_escaped(o, prompt);
+    o.push_str("</pre></details></div>\n");
 }
 
 /// One step: prose, with each fenced block as a copyable command.
@@ -682,6 +1073,17 @@ details[open] > summary > .chev { transform: rotate(90deg); }
 .quiet .title { font-weight: 400; }
 .quiet .sev { color: var(--muted); font-weight: 400; }
 
+.hosts { margin-top: 24px; }
+.pills, .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.pills { margin-bottom: 12px; }
+.pill { min-height: 28px; padding: 0 12px; border: 1px solid var(--ctl); border-radius: 14px; background: none; font-size: var(--small); }
+.pill:hover { background: var(--inset); }
+.pill[aria-pressed="true"] { border-color: var(--ink); background: var(--ink); color: var(--bg); }
+.chips { margin-top: 4px; }
+.chip { padding: 0 8px; border-radius: 10px; background: var(--inset); color: var(--ink); }
+.host { margin-top: 4px; }
+.host > :not(summary) { margin-left: 16px; }
+
 .body { padding: 8px 28px 24px 40px; }
 h4 { margin: 16px 0 4px; font-size: var(--small); font-weight: 600; }
 .body > h4:first-child { margin-top: 0; }
@@ -741,7 +1143,7 @@ footer span { margin-right: auto; }
 const SCRIPT: &str = r##"(function () {
   "use strict";
   var root = document.documentElement;
-  var FOLDS = "details.issue, details.group-fold:not(#sec-appendix)";
+  var FOLDS = "details.issue, details.host, details.group-fold:not(#sec-appendix)";
   function id(name) { return document.getElementById(name); }
   function all(sel) { return Array.from(document.querySelectorAll(sel)); }
   function openAncestors(el) {
@@ -826,6 +1228,31 @@ const SCRIPT: &str = r##"(function () {
     (before || []).forEach(function (p) { p[0].open = p[1]; });
     before = null;
   });
+})();
+"##;
+
+/// Shows only what concerns one host, in fleet reports.
+const FILTER_SCRIPT: &str = r##"(function () {
+  "use strict";
+  function all(sel, from) { return Array.from((from || document).querySelectorAll(sel)); }
+  var pills = all("[data-filter]");
+  function show(host) {
+    pills.forEach(function (p) { p.setAttribute("aria-pressed", String(p.dataset.filter === host)); });
+    all("[data-hosts]").forEach(function (el) {
+      el.hidden = host !== "" && el.dataset.hosts.split(" ").indexOf(host) < 0;
+    });
+    // Prompts and counts that cover other hosts too
+    all(".all-hosts").forEach(function (el) { el.hidden = host !== ""; });
+    all(".group, .group-fold").forEach(function (group) {
+      var items = all(".issue, tbody > tr", group);
+      if (!items.length) return;
+      var left = items.filter(function (el) { return !el.hidden; }).length;
+      var count = group.querySelector(".count");
+      if (count) count.textContent = left;
+      group.hidden = !left;
+    });
+  }
+  pills.forEach(function (p) { p.addEventListener("click", function () { show(p.dataset.filter); }); });
 })();
 "##;
 

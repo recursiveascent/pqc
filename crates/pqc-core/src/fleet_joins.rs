@@ -2,8 +2,9 @@
 //! known_hosts pins of other fleet hosts' keys.
 
 use crate::evidence::{Binding, Check, Coverage, Facts, HostFacts, KeyMaterial, Observation, Role, Snapshot, context};
-use crate::fleet::{FleetHost, HostMode, Vantage};
+use crate::fleet::{FleetHost, HostMode, HostSnapshotMeta, Vantage};
 use crate::policy::{Policy, blocks, refine};
+use crate::report::ssh_fingerprint;
 use crate::store::{Store, StoreError};
 use crate::{H, Profile, Verdict};
 use serde::{Deserialize, Serialize};
@@ -29,25 +30,32 @@ pub struct HostEvidence {
 impl HostEval {
     pub fn load(store: &Store, host: &FleetHost) -> Result<HostEval, StoreError> {
         let latest = |vantage| -> Result<Option<HostEvidence>, StoreError> {
-            let Some(meta) = store.latest_host_snapshot(&host.id, vantage)? else { return Ok(None) };
-            Ok(Some(HostEvidence {
-                captured_at: meta.captured_at,
-                facts: meta.host_facts,
-                snapshot: store.snapshot(meta.snapshot_id)?.snapshot,
-                key_material: key_material(&meta.bundle_meta),
-            }))
+            let meta = store.latest_host_snapshot(&host.id, vantage)?;
+            meta.map(|m| HostEvidence::load(store, m)).transpose()
         };
         Ok(HostEval { host: host.clone(), local: latest(Vantage::Local)?, probe: latest(Vantage::Probe)? })
     }
 }
 
-/// Reads `{"observation_meta": {"<observation id>": {"key_material": ...}}}`.
+impl HostEvidence {
+    pub fn load(store: &Store, meta: HostSnapshotMeta) -> Result<HostEvidence, StoreError> {
+        Ok(HostEvidence {
+            captured_at: meta.captured_at,
+            facts: meta.host_facts,
+            snapshot: store.snapshot(meta.snapshot_id)?.snapshot,
+            key_material: key_material(&meta.bundle_meta),
+        })
+    }
+}
+
+/// Reads `{"obs_meta": {"<observation id>": [<source>, <key material>]}}`, as
+/// `MaterializedBundle::bundle_meta_json` writes it, or
+/// `{"observation_meta": {"<observation id>": {"key_material": ...}}}`.
 fn key_material(bundle_meta: &serde_json::Value) -> BTreeMap<H, KeyMaterial> {
-    let Some(entries) = bundle_meta["observation_meta"].as_object() else { return BTreeMap::new() };
-    entries
-        .iter()
-        .filter_map(|(id, m)| Some((id.clone(), KeyMaterial::deserialize(m.get("key_material")?).ok()?)))
-        .collect()
+    let entries = |name: &str| bundle_meta[name].as_object().into_iter().flatten();
+    let pairs = entries("obs_meta").map(|(id, m)| (id, &m[1]));
+    let objects = entries("observation_meta").map(|(id, m)| (id, &m["key_material"]));
+    pairs.chain(objects).filter_map(|(id, m)| Some((id.clone(), KeyMaterial::deserialize(m).ok()?))).collect()
 }
 
 struct Key<'a> {
@@ -87,14 +95,6 @@ fn keys(evidence: Option<&HostEvidence>) -> impl Iterator<Item = Key<'_>> {
 
 fn keys_in_role(evidence: Option<&HostEvidence>, role: Role) -> impl Iterator<Item = Key<'_>> {
     keys(evidence).filter(move |k| k.observation.role == role)
-}
-
-// ponytail: copy of report::ssh_fingerprint; share it once report.rs settles.
-/// A fingerprint as `ssh-keygen -l` prints it.
-fn ssh_fingerprint(hex: &str) -> String {
-    use base64::Engine;
-    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-    format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes))
 }
 
 /// What to replace a weak key with.
