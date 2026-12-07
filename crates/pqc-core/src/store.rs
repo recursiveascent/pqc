@@ -2,16 +2,18 @@
 //! publication is one `BEGIN IMMEDIATE` transaction, so a killed process
 //! publishes nothing.
 
-use crate::evidence::{Coverage, Observation, Snapshot};
+use crate::evidence::{Coverage, HostFacts, Observation, Snapshot};
+use crate::fleet::{FleetHost, HostAttempt, HostMode, HostSnapshotMeta, Vantage};
 use crate::policy::{Assessment, BUNDLE, Decision, Finding, Policy};
 use crate::scope::{Inventory, Plan, Target};
-use crate::{H, Profile, canonical, hash};
+use crate::{H, Profile, canonical, hash, valid_host_id};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql"), include_str!("../migrations/0002_fleet.sql")];
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -156,39 +158,7 @@ impl Store {
         {
             return if &h == request_hash { Ok(id) } else { Err(StoreError::Conflict("REQUEST_ID_CONFLICT")) };
         }
-        for t in inventory.targets.iter().filter(|t| plan.targets.contains(&t.id)) {
-            tx.execute(
-                "INSERT INTO target(id, spec, spec_hash) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, spec_hash = excluded.spec_hash",
-                params![t.id, j(t), hash("pqc/target/v1", t)],
-            )?;
-        }
-        let state = if snap.partial() { "partial" } else { "complete" };
-        tx.execute(
-            "INSERT INTO snapshot(request_id, request_hash, captured_at, inventory, plan, evidence_hash, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![request_id, request_hash, captured_at, j(inventory), j(plan), snap.evidence_hash, state],
-        )?;
-        let id = tx.last_insert_rowid();
-        {
-            let mut ins = tx.prepare(
-                "INSERT INTO observation(snapshot_id, target_id, id, context_id, role, kind, outcome, facts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for o in &snap.observations {
-                let facts = serde_json::to_value(&o.facts)?;
-                let kind = facts["kind"].as_str().unwrap_or("").to_string();
-                let outcome = facts.get("binding").or(facts.get("outcome")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let role = serde_json::to_value(o.role)?.as_str().unwrap_or("").to_string();
-                ins.execute(params![id, o.target, o.id, o.context, role, kind, outcome, j(o)])?;
-            }
-            for c in &snap.coverage {
-                let check = serde_json::to_value(c.check)?.as_str().unwrap_or("").to_string();
-                let outcome = if c.complete { "COMPLETE" } else { "INCOMPLETE" };
-                ins.execute(params![id, c.target, c.id, c.context, check, "COVERAGE", outcome, j(c)])?;
-            }
-        }
-        insert_assessment(&tx, id, assessment)?;
+        let id = insert_scan(&tx, request_id, request_hash, captured_at, inventory, plan, snap, assessment)?;
         tx.commit()?;
         Ok(id)
     }
@@ -295,12 +265,25 @@ impl Store {
     }
 
     pub fn history(&self) -> R<Vec<HistoryEntry>> {
-        let mut stmt =
-            self.conn.prepare("SELECT id, captured_at, evidence_hash, state FROM snapshot ORDER BY captured_at, id")?;
+        self.history_where("TRUE")
+    }
+
+    fn history_where(&self, filter: &'static str) -> R<Vec<HistoryEntry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, captured_at, evidence_hash, state FROM snapshot WHERE {filter} ORDER BY captured_at, id"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(HistoryEntry { snapshot_id: r.get(0)?, captured_at: r.get(1)?, evidence_hash: r.get(2)?, state: r.get(3)? })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `history` without other machines' snapshots.
+    pub fn local_only_history(&self) -> R<Vec<HistoryEntry>> {
+        self.history_where(
+            "id NOT IN (SELECT hs.snapshot_id FROM host_snapshot hs JOIN fleet_host h ON h.id = hs.host_id
+                        WHERE h.mode <> 'local')",
+        )
     }
 
     pub fn targets(&self) -> R<Vec<Target>> {
@@ -418,6 +401,262 @@ impl Store {
     }
 }
 
+/// Fleet roster and per-host snapshots.
+impl Store {
+    /// Add a host, or update it if it is already in the roster. The time it
+    /// was first added is kept.
+    pub fn upsert_fleet_host(&mut self, h: &FleetHost) -> R<()> {
+        if !valid_host_id(&h.id) {
+            return Err(StoreError::Invalid(format!("invalid host id {:?}", h.id)));
+        }
+        self.conn.execute(
+            "INSERT INTO fleet_host(id, ssh_target, mode, probe_endpoints, default_sudo, remote_bin, active, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET ssh_target = excluded.ssh_target, mode = excluded.mode,
+               probe_endpoints = excluded.probe_endpoints, default_sudo = excluded.default_sudo,
+               remote_bin = excluded.remote_bin, active = excluded.active",
+            params![
+                h.id, h.ssh_target, h.mode.as_str(), j(&h.probe_endpoints), h.default_sudo, h.remote_bin, h.active,
+                h.added_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Take a host out of the active roster, keeping its history.
+    pub fn deactivate_fleet_host(&mut self, id: &str) -> R<()> {
+        match self.conn.execute("UPDATE fleet_host SET active = 0 WHERE id = ?1", [id])? {
+            0 => Err(StoreError::NotFound("UNKNOWN_HOST")),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn get_fleet_host(&self, id: &str) -> R<Option<FleetHost>> {
+        let sql = format!("{SELECT_HOST} WHERE id = ?1");
+        self.conn.query_row(&sql, [id], row_host).optional()?.transpose()
+    }
+
+    /// Rostered hosts by id; removed ones only if `include_inactive`.
+    pub fn list_fleet_hosts(&self, include_inactive: bool) -> R<Vec<FleetHost>> {
+        let mut stmt = self.conn.prepare(&format!("{SELECT_HOST} WHERE active OR ?1 ORDER BY id"))?;
+        let rows = stmt.query_map([include_inactive], row_host)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Record the outcome of examining a host. Only the latest attempt per
+    /// vantage is kept.
+    pub fn record_host_attempt(&mut self, host_id: &str, vantage: Vantage, attempted_at: i64, error: Option<&str>) -> R<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_host(&tx, host_id)?;
+        tx.execute(
+            "INSERT INTO host_attempt(host_id, vantage, attempted_at, error) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id, vantage) DO UPDATE SET attempted_at = excluded.attempted_at, error = excluded.error
+             WHERE excluded.attempted_at >= host_attempt.attempted_at",
+            params![host_id, vantage.as_str(), attempted_at, error],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The latest attempt from each vantage the host was examined from.
+    pub fn host_attempts(&self, host_id: &str) -> R<Vec<HostAttempt>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT vantage, attempted_at, error FROM host_attempt WHERE host_id = ?1 ORDER BY vantage")?;
+        let rows = stmt.query_map([host_id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = vec![];
+        for row in rows {
+            let (vantage, attempted_at, error) = row?;
+            out.push(HostAttempt { host_id: host_id.into(), vantage: parse_vantage(&vantage)?, attempted_at, error });
+        }
+        Ok(out)
+    }
+
+    /// `commit_host_snapshot_with_meta` without bundle metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_host_snapshot(
+        &mut self,
+        host_id: &str,
+        vantage: Vantage,
+        bundle_digest: Option<&H>,
+        host_facts: &HostFacts,
+        request_id: &str,
+        request_hash: &H,
+        captured_at: i64,
+        inventory: &Inventory,
+        plan: &Plan,
+        snap: &Snapshot,
+        assessment: &Assessment,
+    ) -> R<i64> {
+        self.commit_host_snapshot_with_meta(
+            host_id, vantage, bundle_digest, host_facts, None, request_id, request_hash, captured_at, inventory, plan,
+            snap, assessment,
+        )
+    }
+
+    /// `commit_scan` for a rostered host. Committing a bundle the host has
+    /// already had imported returns the existing snapshot. Target IDs belong
+    /// to the first host that commits them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_host_snapshot_with_meta(
+        &mut self,
+        host_id: &str,
+        vantage: Vantage,
+        bundle_digest: Option<&H>,
+        host_facts: &HostFacts,
+        bundle_meta: Option<&serde_json::Value>,
+        request_id: &str,
+        request_hash: &H,
+        captured_at: i64,
+        inventory: &Inventory,
+        plan: &Plan,
+        snap: &Snapshot,
+        assessment: &Assessment,
+    ) -> R<i64> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(digest) = bundle_digest {
+            let imported = tx
+                .query_row(
+                    "SELECT snapshot_id, vantage FROM host_snapshot WHERE host_id = ?1 AND bundle_digest = ?2",
+                    [host_id, digest],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((id, v)) = imported {
+                return if v == vantage.as_str() { Ok(id) } else { Err(StoreError::Conflict("VANTAGE_MISMATCH")) };
+            }
+        }
+        let committed = tx
+            .query_row(
+                "SELECT s.id, s.request_hash = ?2 AND hs.host_id IS ?3 AND hs.vantage IS ?4
+                 FROM snapshot s LEFT JOIN host_snapshot hs ON hs.snapshot_id = s.id WHERE s.request_id = ?1",
+                params![request_id, request_hash, host_id, vantage.as_str()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        if let Some((id, same)) = committed {
+            return if same { Ok(id) } else { Err(StoreError::Conflict("REQUEST_ID_CONFLICT")) };
+        }
+        require_host(&tx, host_id)?;
+        // Ownership is read from inventories, so evidence must stay within its own.
+        let claimed: BTreeSet<&str> = inventory.targets.iter().map(|t| t.id.as_str()).collect();
+        let mut observed = snap.observations.iter().map(|o| &o.target).chain(snap.coverage.iter().map(|c| &c.target));
+        if let Some(t) = observed.find(|t| !claimed.contains(t.as_str())) {
+            return Err(StoreError::Invalid(format!("evidence about target {t:?}, which is not in the inventory")));
+        }
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM host_snapshot hs JOIN snapshot s ON s.id = hs.snapshot_id,
+                 json_each(s.inventory, '$.targets') t
+               WHERE hs.host_id <> ?1
+                 AND json_extract(t.value, '$.id') IN (SELECT value FROM json_each(?2)))",
+            params![host_id, j(&claimed)],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict("TARGET_ID_COLLISION"));
+        }
+        let id = insert_scan(&tx, request_id, request_hash, captured_at, inventory, plan, snap, assessment)?;
+        tx.execute(
+            "INSERT INTO host_snapshot(snapshot_id, host_id, vantage, bundle_digest, host_facts, bundle_meta, captured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id, host_id, vantage.as_str(), bundle_digest, j(host_facts), bundle_meta.map_or("{}".into(), j),
+                captured_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Host and bundle metadata of a snapshot, if it is a rostered host's.
+    pub fn host_snapshot_meta(&self, snapshot_id: i64) -> R<Option<HostSnapshotMeta>> {
+        let sql = format!("{SELECT_HOST_SNAPSHOT} WHERE snapshot_id = ?1");
+        self.conn.query_row(&sql, [snapshot_id], row_host_snapshot).optional()?.transpose()
+    }
+
+    /// The host's most recently captured snapshot from a vantage.
+    pub fn latest_host_snapshot(&self, host_id: &str, vantage: Vantage) -> R<Option<HostSnapshotMeta>> {
+        let sql = format!(
+            "{SELECT_HOST_SNAPSHOT} WHERE host_id = ?1 AND vantage = ?2
+             ORDER BY captured_at DESC, snapshot_id DESC LIMIT 1"
+        );
+        self.conn.query_row(&sql, [host_id, vantage.as_str()], row_host_snapshot).optional()?.transpose()
+    }
+
+    /// The snapshot captured before this one on the same host and vantage.
+    pub fn previous_host_snapshot(&self, snapshot_id: i64) -> R<Option<HostSnapshotMeta>> {
+        let m = self.host_snapshot_meta(snapshot_id)?.ok_or(StoreError::NotFound("HOST_SNAPSHOT_NOT_FOUND"))?;
+        let sql = format!(
+            "{SELECT_HOST_SNAPSHOT} WHERE host_id = ?1 AND vantage = ?2 AND (captured_at, snapshot_id) < (?3, ?4)
+             ORDER BY captured_at DESC, snapshot_id DESC LIMIT 1"
+        );
+        let args = params![m.host_id, m.vantage.as_str(), m.captured_at, m.snapshot_id];
+        self.conn.query_row(&sql, args, row_host_snapshot).optional()?.transpose()
+    }
+
+    /// All of a host's snapshots from a vantage, most recently captured first.
+    pub fn host_snapshots_for_history(&self, host_id: &str, vantage: Vantage) -> R<Vec<HostSnapshotMeta>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SELECT_HOST_SNAPSHOT} WHERE host_id = ?1 AND vantage = ?2 ORDER BY captured_at DESC, snapshot_id DESC"
+        ))?;
+        let rows = stmt.query_map([host_id, vantage.as_str()], row_host_snapshot)?;
+        rows.map(|r| r?).collect()
+    }
+}
+
+fn require_host(tx: &rusqlite::Transaction, id: &str) -> R<()> {
+    tx.query_row("SELECT 1 FROM fleet_host WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .ok_or(StoreError::NotFound("UNKNOWN_HOST"))
+}
+
+fn parse_vantage(s: &str) -> R<Vantage> {
+    Vantage::parse(s).ok_or_else(|| StoreError::Integrity("bad vantage".into()))
+}
+
+const SELECT_HOST: &str =
+    "SELECT id, ssh_target, mode, probe_endpoints, default_sudo, remote_bin, active, added_at FROM fleet_host";
+
+fn row_host(r: &rusqlite::Row) -> rusqlite::Result<R<FleetHost>> {
+    let mode: String = r.get(2)?;
+    let endpoints: String = r.get(3)?;
+    let parse = || -> R<FleetHost> {
+        Ok(FleetHost {
+            id: r.get(0)?,
+            ssh_target: r.get(1)?,
+            mode: HostMode::parse(&mode).ok_or_else(|| StoreError::Integrity("bad host mode".into()))?,
+            probe_endpoints: serde_json::from_str(&endpoints)?,
+            default_sudo: r.get(4)?,
+            remote_bin: r.get(5)?,
+            active: r.get(6)?,
+            added_at: r.get(7)?,
+        })
+    };
+    Ok(parse())
+}
+
+const SELECT_HOST_SNAPSHOT: &str =
+    "SELECT snapshot_id, host_id, vantage, bundle_digest, host_facts, bundle_meta, captured_at FROM host_snapshot";
+
+fn row_host_snapshot(r: &rusqlite::Row) -> rusqlite::Result<R<HostSnapshotMeta>> {
+    let vantage: String = r.get(2)?;
+    let facts: String = r.get(4)?;
+    let meta: String = r.get(5)?;
+    let parse = || -> R<HostSnapshotMeta> {
+        Ok(HostSnapshotMeta {
+            snapshot_id: r.get(0)?,
+            host_id: r.get(1)?,
+            vantage: parse_vantage(&vantage)?,
+            bundle_digest: r.get(3)?,
+            host_facts: serde_json::from_str(&facts)?,
+            bundle_meta: serde_json::from_str(&meta)?,
+            captured_at: r.get(6)?,
+        })
+    };
+    Ok(parse())
+}
+
 type DecisionRow = Result<Decision, StoreError>;
 
 fn row_decision(r: &rusqlite::Row) -> rusqlite::Result<DecisionRow> {
@@ -441,6 +680,53 @@ fn row_decision(r: &rusqlite::Row) -> rusqlite::Result<DecisionRow> {
         })
     };
     Ok(parse())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_scan(
+    tx: &rusqlite::Transaction,
+    request_id: &str,
+    request_hash: &H,
+    captured_at: i64,
+    inventory: &Inventory,
+    plan: &Plan,
+    snap: &Snapshot,
+    assessment: &Assessment,
+) -> R<i64> {
+    for t in inventory.targets.iter().filter(|t| plan.targets.contains(&t.id)) {
+        tx.execute(
+            "INSERT INTO target(id, spec, spec_hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, spec_hash = excluded.spec_hash",
+            params![t.id, j(t), hash("pqc/target/v1", t)],
+        )?;
+    }
+    let state = if snap.partial() { "partial" } else { "complete" };
+    tx.execute(
+        "INSERT INTO snapshot(request_id, request_hash, captured_at, inventory, plan, evidence_hash, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![request_id, request_hash, captured_at, j(inventory), j(plan), snap.evidence_hash, state],
+    )?;
+    let id = tx.last_insert_rowid();
+    {
+        let mut ins = tx.prepare(
+            "INSERT INTO observation(snapshot_id, target_id, id, context_id, role, kind, outcome, facts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for o in &snap.observations {
+            let facts = serde_json::to_value(&o.facts)?;
+            let kind = facts["kind"].as_str().unwrap_or("").to_string();
+            let outcome = facts.get("binding").or(facts.get("outcome")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let role = serde_json::to_value(o.role)?.as_str().unwrap_or("").to_string();
+            ins.execute(params![id, o.target, o.id, o.context, role, kind, outcome, j(o)])?;
+        }
+        for c in &snap.coverage {
+            let check = serde_json::to_value(c.check)?.as_str().unwrap_or("").to_string();
+            let outcome = if c.complete { "COMPLETE" } else { "INCOMPLETE" };
+            ins.execute(params![id, c.target, c.id, c.context, check, "COVERAGE", outcome, j(c)])?;
+        }
+    }
+    insert_assessment(tx, id, assessment)?;
+    Ok(id)
 }
 
 fn insert_assessment(tx: &rusqlite::Transaction, snapshot_id: i64, a: &Assessment) -> R<()> {
