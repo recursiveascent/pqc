@@ -15,14 +15,7 @@ pub const ML_DSA_87_SIG_LEN: usize = 4627;
 pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 
 /// The raw ML-DSA-87 public key that release signatures must verify against.
-///
-/// PLACEHOLDER: no release key exists yet, so this is empty and every
-/// verification against it fails with `BadPublicKey`. To set it, run
-/// `pqc-release-sign keygen --key KEY --pubkey crates/pqc-core/src/release-key.pub`
-/// with KEY on offline storage, and change the value to
-/// `include_bytes!("release-key.pub")`. Never pad the placeholder to full
-/// length: signatures can be forged for an all-zero ML-DSA key.
-pub const EMBEDDED_RELEASE_PUBLIC_KEY: &[u8] = &[];
+pub const EMBEDDED_RELEASE_PUBLIC_KEY: &[u8] = include_bytes!("release-key.pub");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyError {

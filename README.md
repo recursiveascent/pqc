@@ -4,7 +4,7 @@
 
 `pqc` never modifies host configurations, keys, trust stores, or running services on any host, and never sweeps networks. `pqc HOST` sends only credential-free SSH and TLS probes. `pqc` logs in over SSH **only** when you run `pqc fleet scan`, and **only** to hosts you added to the fleet. See [what `pqc` runs on your hosts](#what-pqc-runs-on-your-hosts).
 
-See a [sanitized sample HTML report](https://recursiveascent.github.io/pqc/sample-report.html) ([source](docs/sample-report.html)) or download the latest release from [GitHub Releases](https://github.com/recursiveascent/pqc/releases/tag/v0.2.1).
+See a [sanitized sample HTML report](https://recursiveascent.github.io/pqc/sample-report.html) ([source](docs/sample-report.html)) or download the latest release from [GitHub Releases](https://github.com/recursiveascent/pqc/releases/tag/v0.3.0).
 
 ## Quick start
 
@@ -20,16 +20,16 @@ nix profile install github:recursiveascent/pqc
 
 ### Download a pre-built binary
 
-Download the archive for your platform and check it against the release's `SHA256SUMS.txt`:
+Download the archive for your platform and check it against the release's signed [`SHA256SUMS.txt`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/SHA256SUMS.txt) ([`SHA256SUMS.txt.sig`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/SHA256SUMS.txt.sig)):
 
 | Platform | Archive |
 |---|---|
-| macOS (Apple Silicon) | [`pqc-v0.2.1-aarch64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.1/pqc-v0.2.1-aarch64-apple-darwin.tar.gz) |
-| macOS (Intel) | [`pqc-v0.2.1-x86_64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.2.1/pqc-v0.2.1-x86_64-apple-darwin.tar.gz) |
-| Linux (`x86_64`) | [`pqc-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`](https://github.com/recursiveascent/pqc/releases/latest) |
-| Linux (`aarch64`) | [`pqc-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz`](https://github.com/recursiveascent/pqc/releases/latest) |
+| macOS (Apple Silicon) | [`pqc-v0.3.0-aarch64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/pqc-v0.3.0-aarch64-apple-darwin.tar.gz) |
+| macOS (Intel) | [`pqc-v0.3.0-x86_64-apple-darwin.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/pqc-v0.3.0-x86_64-apple-darwin.tar.gz) |
+| Linux (`x86_64`) | [`pqc-v0.3.0-x86_64-unknown-linux-musl.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/pqc-v0.3.0-x86_64-unknown-linux-musl.tar.gz) |
+| Linux (`aarch64`) | [`pqc-v0.3.0-aarch64-unknown-linux-musl.tar.gz`](https://github.com/recursiveascent/pqc/releases/download/v0.3.0/pqc-v0.3.0-aarch64-unknown-linux-musl.tar.gz) |
 
-Releases after `v0.2.1` have static musl Linux binaries, which run on any distribution, and an offline ML-DSA-87 signature of the checksums, `SHA256SUMS.txt.sig`. (`v0.2.1` and earlier have `-gnu` Linux archives and no signature.) To check the signature from a source checkout you trust:
+Linux archives are static musl binaries, which run on any distribution, and releases starting at `v0.3.0` include an offline ML-DSA-87 signature of the checksums (`SHA256SUMS.txt.sig`). To check the signature from a source checkout you trust:
 
 ```sh
 cargo run --release --locked --bin pqc-release-sign -- verify --input SHA256SUMS.txt --sig SHA256SUMS.txt.sig
@@ -38,9 +38,9 @@ cargo run --release --locked --bin pqc-release-sign -- verify --input SHA256SUMS
 For example, on macOS (Apple Silicon):
 
 ```sh
-curl -fsSLO https://github.com/recursiveascent/pqc/releases/download/v0.2.1/pqc-v0.2.1-aarch64-apple-darwin.tar.gz
-tar -xzf pqc-v0.2.1-aarch64-apple-darwin.tar.gz
-install -m 755 pqc-v0.2.1-aarch64-apple-darwin/pqc /usr/local/bin/pqc
+curl -fsSLO https://github.com/recursiveascent/pqc/releases/download/v0.3.0/pqc-v0.3.0-aarch64-apple-darwin.tar.gz
+tar -xzf pqc-v0.3.0-aarch64-apple-darwin.tar.gz
+install -m 755 pqc-v0.3.0-aarch64-apple-darwin/pqc /usr/local/bin/pqc
 ```
 
 ### Build from source

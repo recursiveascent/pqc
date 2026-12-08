@@ -521,18 +521,29 @@ fn hosts_pqc_has_no_binary_for_fail_alone() {
     assert_eq!((&data["hosts"][2]["host"], &data["hosts"][2]["status"]), (&json!("web1"), &json!("pass")));
 }
 
-/// No release key is built in yet, so nothing can be trusted, or fetched.
+/// A forged or wrongly signed release is rejected before any archive is fetched or staged.
 #[test]
 fn an_unverifiable_release_is_never_staged() {
     let lab = Lab::new("release");
     // Never the platform tests run on, whose own pqc would do.
     let other = if cfg!(target_os = "macos") { "Linux aarch64" } else { "Darwin arm64" };
+    let sums = format!("{}  pqc-v{VERSION}-aarch64-unknown-linux-musl.tar.gz\n", "0".repeat(64));
+    let (_, forged_sig) = pqc_core::verify_release::generate_test_keypair_and_sign(sums.as_bytes());
+    fs::write(lab.path("release-SHA256SUMS.txt"), &sums).unwrap();
+    fs::write(lab.path("release-SHA256SUMS.txt.sig"), &forged_sig).unwrap();
+    script(
+        &lab.path("bin/curl"),
+        &format!(
+            "#!/bin/sh\nD='{}'\necho \"$@\" >>\"$D/curl.log\"\nfor a; do last=$a; done\ncase \"$last\" in\n  */SHA256SUMS.txt) cat \"$D/release-SHA256SUMS.txt\" ;;\n  */SHA256SUMS.txt.sig) cat \"$D/release-SHA256SUMS.txt.sig\" ;;\n  *) exit 22 ;;\nesac\n",
+            lab.dir.display()
+        ),
+    );
     lab.host("web1", &format!("echo '{other}'"));
     lab.add(&["web1"]);
     let o = lab.run(&["fleet", "scan", "--no-probe"]);
     assert_eq!(code(&o), 5, "{o:?}");
     assert_eq!(vantage(&body(&o)["data"]["hosts"][0], "local")["error"]["code"], "RELEASE_VERIFICATION_FAILED");
-    assert_eq!(lab.text("curl.log"), "");
+    assert!(!lab.text("curl.log").contains(".tar.gz"));
     assert!(!lab.text("ssh.log").contains("mktemp"));
 }
 

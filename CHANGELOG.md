@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Multi-host fleet auditing (`pqc fleet`):**
+  - `pqc collect [--host NAME]` runs stateless, read-only local inspection (zero disk writes, no SQLite DB) and emits a narrow canonical JSON `CollectBundle` v1.
+  - `pqc fleet discover` reads literal `Host` aliases from `~/.ssh/config` and peers from `tailscale status --json` completely offline.
+  - `pqc fleet add`, `remove`, `list`, `import`, `scan`, `report`, `packet`, and `prompt` manage explicitly authorized hosts (`ssh`, `local`, `import`, `probe_only`) with append-only per-host snapshots (`0002_fleet.sql`) and incremental single-host rescans.
+  - `pqc fleet scan` runs `pqc collect` over hardened system `ssh` (`BatchMode=yes`, `ForwardAgent=no`, `ClearAllForwardings=yes`, `-T`), reusing a matching preinstalled binary or auto-staging a verified static binary over stdin into an ephemeral `0700` temp directory, plus parallel controller-side active SSH/TLS probes (`PerIpPacer`) and `service_bindings`-gated `VANTAGE_DISAGREEMENT` drift detection.
+  - `pqc fleet report` renders a collated terminal, JSON, and standalone HTML worklist (host status matrix, host filter pills, cardinality-independent persistent issue IDs, and complete `--redact-graph` redaction).
+  - **Cross-host joins:** `shared_keys` maps private-key holders (`PRIVATE_KEY_CONTAINER`) and public-only references to `SshUserAuth` / `SshUserCa` acceptors with profile-aware rotation workflows; `known_hosts` matches direct `SshKnownHost` leaf pins against `ProvedPossession` fleet host keys and 5-condition verified retired keys with a client replacement-trust gate.
+  - **Hardened `Packet` v2 & repeat verification:** `pqc fleet packet` emits prompt-injection-safe packets with `(host.mode, vantage)`-routed `verify_argv` preserving `--profile`; `pqc fleet scan/import --expect-resolved` verifies fresh remediation; `pqc diff --host NAME [--vantage all|local|probe]` tracks per-host progress across partial fleets.
+- **Offline ML-DSA-87 signed releases & Nix flake:**
+  - Embedded offline ML-DSA-87 release signing public key (`crates/pqc-core/src/release-key.pub`) verifying framed `SHA256SUMS.txt.sig` signatures via `aws-lc-rs`, plus `pqc-release-sign` and static musl Linux release archives built via `flake.nix` (`nix flake check`, `nix build`, `nix run`).
+
+### Changed
+- **Captured hostnames everywhere:** Standalone `pqc [check]` and `pqc collect` now capture and normalize the machine's OS short hostname (overridable via `--host NAME`) instead of hardcoded `this-machine`, with OS-fact-driven remediation rendering (`HostFacts`) so a controller renders accurate `systemctl` vs `launchctl` steps for remote hosts. Legacy `this-machine` snapshots remain readable.
+- **Security & parser hardening:** Shared `valid_algorithm_id()` validator, `IGNORE` panic fix, in-memory `sshd -T`/`ssh -G` capture under fixed logical locators, `O_NOFOLLOW` + `0600` file creation for locks, SQLite DBs, and HTML outputs, percent-escaped untrusted bundle locators, and strict `Mode::Imported` / cross-host waiver isolation.
+
 ## [0.2.1] - 2026-12-07
 
 ### Fixed
@@ -42,6 +60,7 @@
 - Active SSH and TLS handshake probes with fixed safety limits and OS file locking.
 - Immutable SQLite snapshot storage, offline profile evaluation (`IMMEDIATE_HYBRID`, `CNSA_2_0_STRICT`, `STOPGAP_NO_256_ECC`), snapshot diffing, expiring risk decisions, standalone HTML reports, agent prompts, remediation packets, and embedded agent skill.
 
+[0.3.0]: https://github.com/recursiveascent/pqc/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/recursiveascent/pqc/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/recursiveascent/pqc/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/recursiveascent/pqc/releases/tag/v0.1.0
