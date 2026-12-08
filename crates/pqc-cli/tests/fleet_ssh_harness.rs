@@ -76,7 +76,7 @@ impl Lab {
         script(&lab.path("bin/ssh"), &MOCK_SSH.replace("@DIR@", &lab.dir.display().to_string()));
         script(&lab.path("bin/tailscale"), "#!/bin/sh\nexit 1\n");
         // Nothing may be downloaded by a test.
-        script(&lab.path("bin/curl"), &format!("#!/bin/sh\necho \"$@\" >>'{}'\nexit 22\n", lab.path("curl.log").display()));
+        script(&lab.path("bin/curl"), &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\nexit 22\n", lab.path("curl.log").display()));
         lab
     }
 
@@ -329,7 +329,7 @@ fn sudo_denied_is_a_required_gap_and_only_installed_binaries_get_a_sudoers_rule(
     assert!(!text.contains("NOPASSWD") && text.contains("--remote-bin"), "{text}");
 
     // When sudo is allowed, there is nothing to report.
-    script(&lab.path("bin/sudo"), "#!/bin/sh\necho \"$@\" >>\"${0%/*}/sudo.log\"\nshift 2\nexec \"$@\"\n");
+    script(&lab.path("bin/sudo"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"${0%/*}/sudo.log\"\nshift 2\nexec \"$@\"\n");
     let (exit, data) = lab.scan(&["--no-probe", "--sudo", "--bin-dir", &lab.bin_dir()]);
     assert_eq!((exit, &data["hosts"][0]["notes"]), (0, &json!([])));
     let log = lab.text("bin/sudo.log");
@@ -534,7 +534,7 @@ fn an_unverifiable_release_is_never_staged() {
     script(
         &lab.path("bin/curl"),
         &format!(
-            "#!/bin/sh\nD='{}'\necho \"$@\" >>\"$D/curl.log\"\nfor a; do last=$a; done\ncase \"$last\" in\n  */SHA256SUMS.txt) cat \"$D/release-SHA256SUMS.txt\" ;;\n  */SHA256SUMS.txt.sig) cat \"$D/release-SHA256SUMS.txt.sig\" ;;\n  *) exit 22 ;;\nesac\n",
+            "#!/bin/sh\nD='{}'\nprintf '%s\\n' \"$*\" >>\"$D/curl.log\"\nfor a; do last=$a; done\ncase \"$last\" in\n  */SHA256SUMS.txt) cat \"$D/release-SHA256SUMS.txt\" ;;\n  */SHA256SUMS.txt.sig) cat \"$D/release-SHA256SUMS.txt.sig\" ;;\n  *) exit 22 ;;\nesac\n",
             lab.dir.display()
         ),
     );
@@ -1033,7 +1033,7 @@ fn discover_lists_candidates_without_contacting_them() {
     fs::write(lab.path("home/.ssh/config"), "Host web1 *.corp !bad db?\n  HostName web1.example.org\nhost=Nas\nMatch host x\nHost *\n").unwrap();
     script(
         &lab.path("bin/tailscale"),
-        "#!/bin/sh\necho \"$*\" >>\"${0%/*}/ts.log\"\ncat <<'END'\n{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"me.tail1.ts.net.\"},\"Peer\":{\"a\":{\"HostName\":\"Pi 4\",\"DNSName\":\"pi-4.tail1.ts.net.\"},\"b\":{\"HostName\":\"x\",\"DNSName\":\"$(reboot).ts.net.\"}}}\nEND\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"${0%/*}/ts.log\"\ncat <<'END'\n{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"me.tail1.ts.net.\"},\"Peer\":{\"a\":{\"HostName\":\"Pi 4\",\"DNSName\":\"pi-4.tail1.ts.net.\"},\"b\":{\"HostName\":\"x\",\"DNSName\":\"$(reboot).ts.net.\"}}}\nEND\n",
     );
     let o = lab.run(&["fleet", "discover", "--json"]);
     assert_eq!(code(&o), 0, "{o:?}");
