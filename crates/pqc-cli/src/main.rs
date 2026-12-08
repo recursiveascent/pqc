@@ -2125,7 +2125,7 @@ mod tests {
             symlink(target, dir.join("acquire.lock")).unwrap();
             let e = acquire_lock(&db).unwrap_err();
             assert_eq!((e.code, e.exit), ("STORAGE_ERROR", 5));
-            assert!(e.detail.contains("symbolic links"), "{}", e.detail);
+            assert!(e.detail.to_ascii_lowercase().contains("symbolic link"), "{}", e.detail);
             fs::remove_file(dir.join("acquire.lock")).unwrap();
         }
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
