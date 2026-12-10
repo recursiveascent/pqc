@@ -40,6 +40,7 @@ directives, and concrete `pqc` implications.
 Monitor posts, RSS feeds (e.g., `curl -fsSL https://words.filippo.io/rss/`),
 and public technical writeups from:
 - Filippo Valsorda / Geomys (`words.filippo.io`)
+- Christopher Soghoian (`https://soghoian.net/blog/`, Atom feed `https://soghoian.net/blog/atom.xml`)
 - Matthew Green, Thomas Ptacek, Bas Westerbaan & Cloudflare Research,
   Sophie Schmieg, Deirdre Connolly, DJB / Tanja Lange, Soatok, Adam Langley,
   Damien Miller (OpenSSH)
